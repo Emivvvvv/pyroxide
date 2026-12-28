@@ -178,17 +178,19 @@ def scoped(
     Context manager to temporarily override execution limits or queue timeouts
     for the current thread or asyncio task.
     """
-    tokens = []
+    # Validate every value before applying any of them.
+    overrides: list[tuple[contextvars.ContextVar[Optional[int]], int]] = []
     if wasm_timeout_ms is not None:
-        val = _positive_int(wasm_timeout_ms, "wasm_timeout_ms")
-        tokens.append((_wasm_timeout_var, _wasm_timeout_var.set(val)))
+        value = _positive_int(wasm_timeout_ms, "wasm_timeout_ms")
+        overrides.append((_wasm_timeout_var, value))
     if wasm_memory_limit_bytes is not None:
-        val = _wasm_memory_bytes(wasm_memory_limit_bytes, "wasm_memory_limit_bytes")
-        tokens.append((_wasm_memory_limit_var, _wasm_memory_limit_var.set(val)))
+        value = _wasm_memory_bytes(wasm_memory_limit_bytes, "wasm_memory_limit_bytes")
+        overrides.append((_wasm_memory_limit_var, value))
     if queue_timeout_ms is not None:
-        val = _nonnegative_int(queue_timeout_ms, "queue_timeout_ms")
-        tokens.append((_queue_timeout_var, _queue_timeout_var.set(val)))
+        value = _nonnegative_int(queue_timeout_ms, "queue_timeout_ms")
+        overrides.append((_queue_timeout_var, value))
 
+    tokens = [(var, var.set(value)) for var, value in overrides]
     try:
         yield
     finally:
