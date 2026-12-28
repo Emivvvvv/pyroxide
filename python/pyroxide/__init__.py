@@ -15,6 +15,7 @@ Exports:
 from . import config
 from ._pyroxide import (  # noqa: F401
     ForkSafetyError,
+    TaskCancelledError,
     get_status,
     register_dylib,
     submit_task,
@@ -89,6 +90,7 @@ __all__ = [
     "TaskGroup",
     "shutdown",
     "ForkSafetyError",
+    "TaskCancelledError",
     "generate_stubs",
     "set_wasm_limits",
     "set_queue_timeout",

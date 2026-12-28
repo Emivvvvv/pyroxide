@@ -68,3 +68,62 @@ def long_isolated_task_helper(x):
 @task(isolated=True)
 def large_payload_task_helper(payload):
     return payload[:100]
+
+
+class UnpicklableError(Exception):
+    """Pickles, but cannot be loaded because __init__ needs two arguments."""
+
+    def __init__(self, code: int, detail: str) -> None:
+        super().__init__(f"{code}: {detail}")
+
+
+@task(isolated=True)
+def raise_isolated(kind):
+    if kind == "key":
+        raise KeyError("missing")
+    if kind == "unpicklable":
+        raise UnpicklableError(7, "detail")
+    if kind == "exit":
+        raise SystemExit(3)
+    return kind
+
+
+@task(isolated=True)
+def combine_isolated(first, second=0, *, scale=1):
+    return (first + second) * scale
+
+
+@task
+def plain_double(value):
+    return value * 2
+
+
+@task
+def plain_failure(value):
+    raise LookupError(value)
+
+
+@task(isolated=True)
+def call_nested_tasks(value):
+    single = plain_double(value).result()
+    batch = [handle.result() for handle in plain_double.batch([1, 2])]
+    failed = plain_failure("inner")
+    try:
+        failed.result()
+    except LookupError:
+        return single, batch, failed.status
+    return None
+
+
+@task(isolated=True)
+def run_child_python(code):
+    import subprocess
+    import sys
+
+    child = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    return child.stdout.strip() or child.stderr
+
+
+@task(isolated=True)
+def print_line(value):
+    print(f"line-{value}")

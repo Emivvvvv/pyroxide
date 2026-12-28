@@ -1,10 +1,30 @@
 """Native FFI proxy implementation."""
 
+import struct
 from typing import Any, Optional
 
 from ._ffi_types import build_argument_format, build_return_format, validate_ffi_type
 from ._pyroxide import submit_dylib_batch, submit_dylib_task
 from .types import TaskHandle
+
+
+class FfiTaskHandle(TaskHandle[Any]):
+    """A handle that decodes the native return value of a typed FFI call."""
+
+    def __init__(self, task_id: int, symbol_name: str, return_type: str) -> None:
+        super().__init__(task_id)
+        self._symbol_name = symbol_name
+        self._return_type = return_type
+
+    def _convert(self, value: Any) -> Any:
+        unpack_format = build_return_format(self._return_type)
+        expected = struct.calcsize(unpack_format)
+        if len(value) != expected:
+            raise RuntimeError(
+                f"FFI symbol '{self._symbol_name}' returned {len(value)} bytes, "
+                f"but {self._return_type} requires {expected} bytes."
+            )
+        return struct.unpack(unpack_format, value)[0]
 
 
 class DylibProxy:
@@ -20,8 +40,6 @@ class DylibProxy:
     def __getattr__(self, symbol_name: str):
         sig = self._signatures.get(symbol_name)
         if sig:
-            import struct
-
             # FFI custom signature call
             args_types = sig.get("args", [])
             if "ret" not in sig:
@@ -43,27 +61,9 @@ class DylibProxy:
                 ) from e
 
             pack_format = build_argument_format(args_types)
-            unpack_format = build_return_format(ret_type)
-            expected_ret_len = struct.calcsize(unpack_format)
 
             def ffi_handle(task_id: int) -> TaskHandle:
-                handle = TaskHandle(task_id)
-                original_result = handle.result
-
-                def ffi_result(
-                    timeout_sec: Optional[float] = None, consume: bool = True
-                ) -> Any:
-                    res_bytes = original_result(
-                        timeout_sec=timeout_sec, consume=consume
-                    )
-                    if len(res_bytes) != expected_ret_len:
-                        raise RuntimeError(
-                            f"FFI symbol '{symbol_name}' returned {len(res_bytes)} bytes, but {ret_type} requires {expected_ret_len} bytes."
-                        )
-                    return struct.unpack(unpack_format, res_bytes)[0]
-
-                setattr(handle, "result", ffi_result)
-                return handle
+                return FfiTaskHandle(task_id, symbol_name, ret_type)
 
             def ffi_method(*args) -> TaskHandle:
                 from .config import _get_scoped_queue_timeout_ms

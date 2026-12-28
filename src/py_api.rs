@@ -1,7 +1,8 @@
+#[cfg(unix)]
 use crate::async_waker;
 use crate::backends::dylib::{register_dylib_internal, unregister_dylib_internal};
 use crate::backends::wasm::{get_wasm_module, register_wasm_module_internal};
-use crate::broker::{self, get_engine_stats, get_task_result, get_task_status, wait_task};
+use crate::broker::{self, get_engine_stats, get_task_result, get_task_status};
 use crate::config::{
     set_global_queue_timeout_ms_internal, set_global_wasm_memory_limit_bytes_internal,
     set_global_wasm_timeout_ms_internal,
@@ -13,8 +14,18 @@ use crate::registry::{
 
 use object::Object;
 use pyo3::prelude::*;
+use std::time::{Duration, Instant};
 
 pyo3::create_exception!(_pyroxide, ForkSafetyError, pyo3::exceptions::PyRuntimeError);
+pyo3::create_exception!(
+    _pyroxide,
+    TaskCancelledError,
+    pyo3::exceptions::PyRuntimeError,
+    "The task was cancelled before it produced a result."
+);
+
+/// How long a blocking wait runs before it lets Python handle signals.
+const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
 #[pyfunction]
 pub(crate) fn set_global_wasm_memory_limit_bytes(bytes: usize) {
@@ -127,9 +138,13 @@ pub(crate) fn submit_dylib_batch(
 }
 
 #[pyfunction]
-pub(crate) fn register_wasm_module(module_name: String, wasm_bytes: Vec<u8>) -> PyResult<()> {
+pub(crate) fn register_wasm_module(
+    py: Python<'_>,
+    module_name: String,
+    wasm_bytes: Vec<u8>,
+) -> PyResult<()> {
     broker::check_engine_process()?;
-    register_wasm_module_internal(module_name.clone(), wasm_bytes.clone())
+    py.detach(|| register_wasm_module_internal(module_name.clone(), wasm_bytes.clone()))
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let bytes = WASM_BYTES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     bytes
@@ -146,11 +161,15 @@ pub(crate) fn register_wasm_module(module_name: String, wasm_bytes: Vec<u8>) -> 
 }
 
 #[pyfunction]
-pub(crate) fn register_wasm_wat(module_name: String, wat_str: String) -> PyResult<()> {
+pub(crate) fn register_wasm_wat(
+    py: Python<'_>,
+    module_name: String,
+    wat_str: String,
+) -> PyResult<()> {
     broker::check_engine_process()?;
     let wasm_bytes = wat::parse_str(&wat_str)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-    register_wasm_module_internal(module_name.clone(), wasm_bytes.clone())
+    py.detach(|| register_wasm_module_internal(module_name.clone(), wasm_bytes.clone()))
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let bytes = WASM_BYTES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
     bytes
@@ -290,12 +309,23 @@ pub(crate) fn wait_status(
     timeout_ms: Option<u64>,
 ) -> PyResult<String> {
     broker::check_engine_process()?;
-    let res = py.detach(move || wait_task(task_id, timeout_ms));
-    match res {
-        Some(status) => Ok(status),
-        None => Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "Task ID {task_id} not found"
-        ))),
+    let task = broker::find_task(task_id).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(format!("Task ID {task_id} not found"))
+    })?;
+    // An unrepresentable deadline is far enough away to mean "no deadline".
+    let deadline = timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+    loop {
+        let slice = deadline.map_or(SIGNAL_CHECK_INTERVAL, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(SIGNAL_CHECK_INTERVAL)
+        });
+        let finished = py.detach(|| broker::wait_for_completion(&task, slice));
+        if finished || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            let status = task.status.load(std::sync::atomic::Ordering::Acquire);
+            return Ok(crate::task::TaskStatus::to_status_string(status));
+        }
+        py.check_signals()?;
     }
 }
 
@@ -304,7 +334,7 @@ pub(crate) fn get_result(py: Python<'_>, task_id: usize) -> PyResult<Bound<'_, P
     broker::check_engine_process()?;
     match get_task_result(py, task_id) {
         Some(Ok(val)) => Ok(val.into_bound(py)),
-        Some(Err(err)) => Err(pyo3::exceptions::PyRuntimeError::new_err(err)),
+        Some(Err(error)) => Err(error),
         None => Err(pyo3::exceptions::PyValueError::new_err(format!(
             "Task ID {task_id} result not found or task is still running/failed without details"
         ))),
@@ -406,8 +436,9 @@ pub(crate) fn get_dylib_path(name: String) -> PyResult<Option<String>> {
 }
 
 #[pyfunction]
-pub(crate) fn start_worker_loop(socket_path: String) -> PyResult<()> {
-    crate::worker_process::start_worker_loop(&socket_path)
+pub(crate) fn start_worker_loop(py: Python<'_>, socket_path: String) -> PyResult<()> {
+    // Detach so that threads started by user code keep running between tasks.
+    py.detach(|| crate::worker_process::start_worker_loop(&socket_path))
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)
 }
 
@@ -439,7 +470,11 @@ pub(crate) fn _resume_start_claim_test_hook() -> PyResult<()> {
 #[pyfunction]
 #[pyo3(signature = (wait=true, cancel_pending=false))]
 pub(crate) fn shutdown_engine(py: Python<'_>, wait: bool, cancel_pending: bool) -> PyResult<()> {
-    py.detach(move || broker::shutdown_engine(wait, cancel_pending))
+    py.detach(|| broker::begin_shutdown(wait, cancel_pending))?;
+    while wait && !py.detach(|| broker::wait_for_shutdown(SIGNAL_CHECK_INTERVAL)) {
+        py.check_signals()?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -456,6 +491,7 @@ pub(crate) fn unregister_async_waker(fd: std::os::fd::RawFd) -> bool {
 
 pub(crate) fn register_py_module(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ForkSafetyError", _py.get_type::<ForkSafetyError>())?;
+    m.add("TaskCancelledError", _py.get_type::<TaskCancelledError>())?;
     m.add_function(wrap_pyfunction!(set_global_wasm_memory_limit_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(set_global_wasm_timeout_ms, m)?)?;
     m.add_function(wrap_pyfunction!(set_global_queue_timeout_ms, m)?)?;

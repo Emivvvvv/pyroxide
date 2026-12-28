@@ -13,6 +13,7 @@ pub(crate) struct FrameFlags(u8);
 
 impl FrameFlags {
     const SHARED_MEMORY: u8 = 1;
+    const PICKLED_EXCEPTION: u8 = 2;
 
     pub(crate) const fn inline() -> Self {
         Self(0)
@@ -22,8 +23,13 @@ impl FrameFlags {
         Self(Self::SHARED_MEMORY)
     }
 
+    /// Marks a failed response whose payload is a serialized Python exception.
+    pub(crate) const fn pickled_exception() -> Self {
+        Self(Self::PICKLED_EXCEPTION)
+    }
+
     pub(crate) fn decode(raw: u8) -> Result<Self, String> {
-        if raw & !Self::SHARED_MEMORY != 0 {
+        if raw & !(Self::SHARED_MEMORY | Self::PICKLED_EXCEPTION) != 0 {
             return Err(format!("Unsupported IPC frame flags: {raw:#04x}"));
         }
         Ok(Self(raw))
@@ -35,6 +41,10 @@ impl FrameFlags {
 
     pub(crate) const fn uses_shared_memory(self) -> bool {
         self.0 & Self::SHARED_MEMORY != 0
+    }
+
+    pub(crate) const fn is_pickled_exception(self) -> bool {
+        self.0 & Self::PICKLED_EXCEPTION != 0
     }
 }
 
@@ -455,7 +465,11 @@ mod tests {
     fn frame_flags_reject_unsupported_bits() {
         assert_eq!(FrameFlags::decode(0).unwrap(), FrameFlags::inline());
         assert_eq!(FrameFlags::decode(1).unwrap(), FrameFlags::shared_memory());
-        assert!(FrameFlags::decode(2).is_err());
+        assert_eq!(
+            FrameFlags::decode(2).unwrap(),
+            FrameFlags::pickled_exception()
+        );
+        assert!(FrameFlags::decode(4).is_err());
         assert!(FrameFlags::decode(u8::MAX).is_err());
     }
 
@@ -478,6 +492,6 @@ mod tests {
         assert_eq!(ResponseHeader::decode(header.encode()).unwrap(), header);
 
         assert!(ResponseHeader::decode([2, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
-        assert!(ResponseHeader::decode([1, 2, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(ResponseHeader::decode([1, 4, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
     }
 }

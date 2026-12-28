@@ -53,22 +53,6 @@ pub(crate) fn get_dylib_paths() -> HashMap<String, String> {
         .collect()
 }
 
-pub(crate) fn get_dylib_registrations() -> HashMap<String, RegistryEntry<DylibRegistration>> {
-    DYLIB_PATHS
-        .get_or_init(|| RwLock::new(HashMap::new()))
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
-pub(crate) fn get_wasm_registrations() -> HashMap<String, RegistryEntry<Vec<u8>>> {
-    WASM_BYTES
-        .get_or_init(|| RwLock::new(HashMap::new()))
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
-}
-
 pub(crate) fn get_dylib_registration_sync(
     name: &str,
     known_generation: Option<u64>,
