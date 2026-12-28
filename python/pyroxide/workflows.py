@@ -3,6 +3,7 @@ import asyncio
 import builtins
 from typing import Iterable, List
 
+from pyroxide._pyroxide import TaskCancelledError
 from pyroxide.types import TaskHandle
 
 __all__ = ["TaskGroup", "group"]
@@ -55,63 +56,59 @@ class TaskGroup:
         """Enters the asynchronous context manager."""
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, exc_type, exc_val, exc_tb) -> bool:
         """
         Exits the asynchronous context manager.
-        If an exception occurred, cancels all tasks. Otherwise, waits for all tasks to complete.
+
+        Waits for every task. If the body or a task fails, cancels the other
+        tasks and raises the failures as an ``ExceptionGroup``. If the
+        surrounding asyncio task is cancelled, cancels the group's tasks and
+        lets the cancellation continue without waiting for work that cannot be
+        interrupted.
         """
-        if exc_type is not None:
-            self.cancel()
-
-        exceptions = []
         if exc_val is not None:
-            exceptions.append(exc_val)
-
-        tasks = [
-            asyncio.create_task(h.result_async(consume=False)) for h in self.handles
-        ]
-        if tasks:
-            try:
-                while tasks:
-                    done, pending = await asyncio.wait(
-                        tasks, return_when=asyncio.FIRST_EXCEPTION
-                    )
-                    for t in done:
-                        try:
-                            await t
-                        except Exception as e:
-                            self.cancel()
-                            if (
-                                exc_val is not None
-                                and isinstance(e, RuntimeError)
-                                and "task cancelled" in str(e).lower()
-                            ):
-                                continue
-                            exceptions.append(e)
-                    tasks = list(pending)
-            except Exception as e:
-                self.cancel()
-                exceptions.append(e)
-
-        if exceptions:
-            # Sibling task cancellation errors should be filtered out to reduce noise if there is another root exception
-            has_real_exception = any(
-                not (isinstance(e, RuntimeError) and "cancelled" in str(e).lower())
-                for e in exceptions
-            )
-            if has_real_exception:
-                exceptions = [
-                    e
-                    for e in exceptions
-                    if not (
-                        isinstance(e, RuntimeError) and "cancelled" in str(e).lower()
-                    )
-                ]
-
-            if len(exceptions) == 1 and exceptions[0] == exc_val:
+            self.cancel()
+            if not isinstance(exc_val, Exception):
                 return False
 
-            raise ExceptionGroup("TaskGroup errors", exceptions)
+        waiters = [
+            asyncio.ensure_future(handle.result_async(consume=False))
+            for handle in self.handles
+        ]
+        failures: List[Exception] = []
+        cancellations: List[Exception] = []
+        pending = set(waiters)
+        try:
+            while pending:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_EXCEPTION
+                )
+                for waiter in done:
+                    try:
+                        waiter.result()
+                    except TaskCancelledError as error:
+                        cancellations.append(error)
+                    except Exception as error:
+                        failures.append(error)
+                if failures or cancellations:
+                    self.cancel()
+        except BaseException:
+            self.cancel()
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+            raise
+
+        if exc_val is not None:
+            if not failures:
+                return False
+            failures.insert(0, exc_val)
+
+        # Cancelled siblings are a consequence of a failure, not extra failures.
+        errors = failures or cancellations
+        if errors:
+            raise ExceptionGroup("TaskGroup errors", errors)
+        return False
 
 
 def group(handles: Iterable[TaskHandle]) -> TaskGroup:
