@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import time
 import weakref
 
 import pytest
@@ -100,9 +101,14 @@ def test_failed_tasks_do_not_leak(consume):
 
     before = stats()["active_tasks"]
     references = [fail_once() for _ in range(20)]
-    gc.collect()
-    assert stats()["active_tasks"] <= before
+
+    # A worker thread may hold the last exception briefly after reporting it.
+    deadline = time.monotonic() + 5
+    while any(reference() for reference in references) and time.monotonic() < deadline:
+        time.sleep(0.01)
+        gc.collect()
     assert not any(reference() for reference in references)
+    assert stats()["active_tasks"] <= before
 
 
 def test_nested_tasks_in_a_worker_return_handles():

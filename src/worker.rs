@@ -24,6 +24,36 @@ impl Drop for WorkerContext {
     }
 }
 
+/// A worker's reference to its current task.
+///
+/// The caller may free a task before the worker lets go of it. The worker then
+/// drops the last reference, and needs the GIL to release the Python objects now
+/// instead of at the next Pyroxide call.
+struct TaskLease(Option<Arc<Task>>);
+
+impl TaskLease {
+    fn acquire(broker: &Broker, task_id: usize) -> Option<Self> {
+        let entry = broker.tasks.get(task_id)?;
+        Some(Self(Some(Arc::clone(&*entry))))
+    }
+}
+
+impl std::ops::Deref for TaskLease {
+    type Target = Arc<Task>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("a lease holds its task until drop")
+    }
+}
+
+impl Drop for TaskLease {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take().and_then(Arc::into_inner) {
+            Python::try_attach(|_| drop(task));
+        }
+    }
+}
+
 pub(crate) fn is_in_process_worker() -> bool {
     IN_PROCESS_WORKER.get()
 }
@@ -247,7 +277,7 @@ fn worker_loop(
         }
 
         // 1. Get task from Slab using a read lock
-        let task = broker.tasks.get(task_id).map(|e| Arc::clone(&*e));
+        let task = TaskLease::acquire(&broker, task_id);
 
         if let Some(task) = task {
             crate::broker::release_queue_slot(&admission, &task);
@@ -507,7 +537,7 @@ fn isolated_worker_loop(
             break;
         }
 
-        let task = broker.tasks.get(task_id).map(|entry| Arc::clone(&*entry));
+        let task = TaskLease::acquire(&broker, task_id);
         let Some(task) = task else {
             continue;
         };
