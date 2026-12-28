@@ -62,7 +62,7 @@ def wasmtime_available() -> bool:
 def wasmtime_unavailable_reason() -> str:
     return (
         "wasmtime-py is not installed; install a version matching Pyroxide's "
-        "locked Wasmtime 36.0.12 before comparing direct-host results"
+        "locked Wasmtime 36.0.25 before comparing direct-host results"
     )
 
 
@@ -93,12 +93,12 @@ def wasmtime_host_settings() -> WasmtimeHostSettings:
     ]
     if version is None:
         differences.append("wasmtime-py is unavailable on this host.")
-    elif version != "36.0.12":
+    elif version != "36.0.25":
         differences.append(
-            f"wasmtime-py {version} differs from Pyroxide's locked Wasmtime 36.0.12."
+            f"wasmtime-py {version} differs from Pyroxide's locked Wasmtime 36.0.25."
         )
     return WasmtimeHostSettings(
-        pyroxide_wasmtime_version="36.0.12",
+        pyroxide_wasmtime_version="36.0.25",
         wasmtime_python_version=version,
         epoch_interruption=True,
         host_imports="none",

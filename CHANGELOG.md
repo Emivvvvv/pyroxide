@@ -53,6 +53,7 @@ change before final 1.0 when required to correct a safety or compatibility issue
 ### Security
 
 - The WASM memory limit covers all memories of a guest together, and its tables.
+- Wasmtime 36.0.25 or newer is required, which resolves 21 published advisories.
 
 ## [1.0.0rc1] - 2026-07-30
 
