@@ -4,7 +4,8 @@ import struct
 from typing import Any, Optional
 
 from ._ffi_types import build_argument_format, build_return_format, validate_ffi_type
-from ._pyroxide import submit_dylib_batch, submit_dylib_task
+from ._pyroxide import TaskOptions, submit_dylib_batch, submit_dylib_task
+from ._task_calls import add_submission_methods
 from .types import TaskHandle
 
 
@@ -31,11 +32,16 @@ class DylibProxy:
     """A proxy representing a dynamically loaded shared library."""
 
     def __init__(
-        self, lib_name: str, signatures: Optional[dict] = None, isolated: bool = False
+        self,
+        lib_name: str,
+        signatures: Optional[dict] = None,
+        isolated: bool = False,
+        options: Optional[TaskOptions] = None,
     ):
         self._lib_name = lib_name
         self._signatures = signatures or {}
         self._isolated = isolated
+        self._options = options
 
     def __getattr__(self, symbol_name: str):
         sig = self._signatures.get(symbol_name)
@@ -90,6 +96,7 @@ class DylibProxy:
                     ffi_sig=ffi_sig_arg,
                     isolated=self._isolated,
                     queue_timeout_ms=queue_time,
+                    options=self._options,
                 )
 
                 return ffi_handle(task_id)
@@ -126,11 +133,13 @@ class DylibProxy:
                     ffi_sig=ffi_sig_arg,
                     isolated=self._isolated,
                     queue_timeout_ms=queue_time,
+                    options=self._options,
                     payload_builder=pack_payload,
                 )
                 return [ffi_handle(task_id) for task_id in task_ids]
 
             setattr(ffi_method, "batch", ffi_batch)
+            add_submission_methods(ffi_method, isolated=self._isolated)
             return ffi_method
         else:
             # Regular bytes/string call
@@ -145,6 +154,7 @@ class DylibProxy:
                     ffi_sig=None,
                     isolated=self._isolated,
                     queue_timeout_ms=queue_time,
+                    options=self._options,
                 )
                 return TaskHandle(task_id)
 
@@ -159,9 +169,11 @@ class DylibProxy:
                     ffi_sig=None,
                     isolated=self._isolated,
                     queue_timeout_ms=queue_time,
+                    options=self._options,
                 )
                 return [TaskHandle(task_id) for task_id in task_ids]
 
             setattr(dylib_method, "batch", dylib_batch)
+            add_submission_methods(dylib_method, isolated=self._isolated)
             return dylib_method
 

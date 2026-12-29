@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn request_frame_rejects_unsupported_flags_before_payload() {
-        let bytes = vec![0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let bytes = vec![0, 16, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let error = read_request(&mut Cursor::new(bytes)).unwrap_err();
         assert!(error.contains("Unsupported IPC frame flags"));
     }

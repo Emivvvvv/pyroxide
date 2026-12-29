@@ -7,6 +7,8 @@ execution, and dynamically compiled shared library (dylib) plugins.
 
 Exports:
     - task: Decorator to submit Python functions to the background execution pool.
+    - as_completed: Yields task handles in the order in which they finish.
+    - report_progress / cancel_requested: Let a running task talk to its caller.
     - TaskHandle: Object returned by task submission to query status and await results.
     - register_wasm / wasm_task: WebAssembly sandbox registration and execution.
     - compile_rust / dylib_task: Dynamic shared library compilation and execution.
@@ -16,8 +18,13 @@ from . import config
 from ._pyroxide import (  # noqa: F401
     ForkSafetyError,
     TaskCancelledError,
+    TaskMemoryError,
+    TaskTimeoutError,
+    WorkerCrashedError,
+    cancel_requested,
     get_status,
     register_dylib,
+    report_progress,
     submit_task,
 )
 from ._pyroxide import (
@@ -35,7 +42,7 @@ from .plugins import (
     unregister_dylib,
 )
 from .stubs import generate_stubs
-from .types import TaskHandle
+from .types import TaskHandle, as_completed
 from .wasm import (
     compile_c_wasm,
     compile_rust_wasm,
@@ -91,6 +98,12 @@ __all__ = [
     "shutdown",
     "ForkSafetyError",
     "TaskCancelledError",
+    "TaskTimeoutError",
+    "TaskMemoryError",
+    "WorkerCrashedError",
+    "as_completed",
+    "cancel_requested",
+    "report_progress",
     "generate_stubs",
     "set_wasm_limits",
     "set_queue_timeout",

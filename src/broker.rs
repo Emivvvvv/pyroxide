@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use crate::worker::{spawn_isolated_workers, spawn_workers};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use sharded_slab::Slab;
 
-use crate::task::{Task, TaskError, TaskStatus};
+use crate::task::{Task, TaskError, TaskOptions, TaskStatus};
 
 pub(crate) const STOP_TASK_ID: usize = usize::MAX;
 
@@ -167,6 +168,17 @@ impl QueueAdmission {
         self.changed.notify_all();
     }
 
+    /// Whether a submission would be decided at once: accepted because a slot is
+    /// free, or refused because the engine is shutting down.
+    fn has_room(&self) -> bool {
+        self.is_closed()
+            || *self
+                .available
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                > 0
+    }
+
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
@@ -218,6 +230,8 @@ impl Broker {
             self.completed_count.fetch_add(1, Ordering::Relaxed);
         } else if status == TaskStatus::Failed as u8 {
             self.failed_count.fetch_add(1, Ordering::Relaxed);
+        } else if status == TaskStatus::Cancelled as u8 {
+            self.cancelled_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -424,7 +438,7 @@ fn queue_full_error(timeout_ms: u64) -> PyErr {
     pyo3::exceptions::PyBufferError::new_err(message)
 }
 
-fn enqueue_task(task: Arc<Task>, queue_timeout_ms: Option<u64>) -> PyResult<usize> {
+pub(crate) fn enqueue_task(task: Arc<Task>, queue_timeout_ms: Option<u64>) -> PyResult<usize> {
     check_engine_process()?;
     let engine = get_engine();
     if engine.shutdown_started.load(Ordering::Acquire) || engine.admission.is_closed() {
@@ -488,18 +502,31 @@ fn enqueue_task(task: Arc<Task>, queue_timeout_ms: Option<u64>) -> PyResult<usiz
     Ok(task_id)
 }
 
-pub(crate) fn submit_task(
-    callable: Option<Py<PyAny>>,
+pub(crate) fn queue_has_room() -> PyResult<bool> {
+    check_engine_process()?;
+    Ok(get_engine().admission.has_room())
+}
+
+/// Builds a Python task that sees the submitter's context variables. A context
+/// cannot be pickled, so isolated tasks run without it. Each task needs its own
+/// copy because a context can only be entered once at a time.
+pub(crate) fn build_python_task(
+    py: Python<'_>,
+    callable: Py<PyAny>,
     payload: Py<PyAny>,
     isolated: bool,
-    queue_timeout_ms: Option<u64>,
-) -> PyResult<usize> {
-    let cb = callable.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("No callable provided for Python task")
-    })?;
-    let task = Arc::new(Task::python(cb, payload, isolated));
-
-    enqueue_task(task, queue_timeout_ms)
+    options: Arc<TaskOptions>,
+) -> PyResult<Arc<Task>> {
+    static COPY_CONTEXT: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+    let context = if isolated {
+        None
+    } else {
+        let copy_context = COPY_CONTEXT.import(py, "contextvars", "copy_context")?;
+        Some(copy_context.call0()?.unbind())
+    };
+    Ok(Arc::new(Task::python(
+        callable, payload, context, isolated, options,
+    )))
 }
 
 fn reserve_batch_and_build<T, F>(
@@ -536,6 +563,17 @@ where
     let engine = get_engine();
     if engine.shutdown_started.load(Ordering::Acquire) || engine.admission.is_closed() {
         return Err(shutdown_error());
+    }
+
+    let capacity = engine.admission.capacity;
+    if batch_len > capacity {
+        engine
+            .broker
+            .rejected_count
+            .fetch_add(batch_len as u64, Ordering::Relaxed);
+        return Err(pyo3::exceptions::PyBufferError::new_err(format!(
+            "A batch of {batch_len} tasks can never fit the task queue, which holds {capacity}; use .map() or smaller batches"
+        )));
     }
 
     let timeout_ms = resolve_queue_timeout_ms(queue_timeout_ms);
@@ -636,6 +674,7 @@ pub(crate) fn submit_batch(
     payloads: Py<pyo3::types::PyList>,
     batch_len: usize,
     isolated: bool,
+    options: Arc<TaskOptions>,
     queue_timeout_ms: Option<u64>,
 ) -> PyResult<Vec<usize>> {
     let cb = callable.ok_or_else(|| {
@@ -647,11 +686,13 @@ pub(crate) fn submit_batch(
                 .bind(py)
                 .iter()
                 .map(|payload| {
-                    Ok(Arc::new(Task::python(
+                    build_python_task(
+                        py,
                         cb.clone_ref(py),
                         payload.unbind(),
                         isolated,
-                    )))
+                        Arc::clone(&options),
+                    )
                 })
                 .collect()
         })
@@ -717,6 +758,7 @@ pub(crate) fn submit_dylib_task(
     ffi_sig: Option<(Vec<String>, String)>,
     isolated: bool,
     queue_timeout_ms: Option<u64>,
+    options: Arc<TaskOptions>,
 ) -> PyResult<usize> {
     let task = Arc::new(Task::dylib(
         plugin_name,
@@ -724,6 +766,7 @@ pub(crate) fn submit_dylib_task(
         payload,
         ffi_sig,
         isolated,
+        options,
     ));
 
     enqueue_task(task, queue_timeout_ms)
@@ -739,6 +782,7 @@ pub(crate) fn submit_dylib_batch(
     isolated: bool,
     queue_timeout_ms: Option<u64>,
     payload_builder: Option<Py<PyAny>>,
+    options: Arc<TaskOptions>,
 ) -> PyResult<Vec<usize>> {
     enqueue_batch(batch_len, isolated, queue_timeout_ms, move || {
         Python::attach(|py| {
@@ -757,6 +801,7 @@ pub(crate) fn submit_dylib_batch(
                         payload,
                         ffi_sig.clone(),
                         isolated,
+                        Arc::clone(&options),
                     )))
                 })
                 .collect()
@@ -778,6 +823,7 @@ pub(crate) fn cancel_task(task_id: usize) -> bool {
         let mut current = task.status.load(Ordering::Acquire);
         loop {
             if current == TaskStatus::Running as u8 && !task.isolated {
+                task.cancel_requested.store(true, Ordering::Release);
                 return false;
             }
             if current == TaskStatus::Completed as u8
@@ -806,16 +852,7 @@ pub(crate) fn cancel_task(task_id: usize) -> bool {
                     }
                     release_queue_slot(&engine.admission, &task);
                     if !wait_for_isolated_cleanup {
-                        {
-                            let mut completed = task
-                                .completed_mutex
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            *completed = true;
-                        }
-                        task.completed_cvar.notify_all();
-                        #[cfg(unix)]
-                        crate::async_waker::notify_waker(task_id);
+                        task.finish(task_id);
                     }
                     return true;
                 }
@@ -846,15 +883,13 @@ pub(crate) fn find_task(task_id: usize) -> Option<Arc<Task>> {
 /// Waits up to `timeout` and reports whether the task has finished, including
 /// worker termination for a cancelled isolated task.
 pub(crate) fn wait_for_completion(task: &Task, timeout: Duration) -> bool {
-    let completed = task
-        .completed_mutex
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let (completed, _) = task
+    let (completion, _) = task
         .completed_cvar
-        .wait_timeout_while(completed, timeout, |completed| !*completed)
+        .wait_timeout_while(task.completion(), timeout, |completion| {
+            !completion.finished
+        })
         .unwrap_or_else(|error| error.into_inner());
-    *completed
+    completion.finished
 }
 
 pub(crate) fn get_task_result(py: Python<'_>, task_id: usize) -> Option<PyResult<Py<PyAny>>> {
@@ -867,18 +902,41 @@ pub(crate) fn get_task_result(py: Python<'_>, task_id: usize) -> Option<PyResult
     })
 }
 
-pub(crate) fn free_task(task_id: usize) {
+/// Removes a task record and returns it. Only one caller gets it.
+fn remove_task(task_id: usize) -> Option<Arc<Task>> {
     let engine = get_engine();
-    let task = find_task(task_id);
-    Python::attach(|_| {
-        if engine.broker.tasks.remove(task_id) {
-            engine.broker.task_count.fetch_sub(1, Ordering::Relaxed);
-            // A worker cannot release the slot of a task it can no longer find.
-            if let Some(task) = &task {
-                release_queue_slot(&engine.admission, task);
-            }
+    let task = find_task(task_id)?;
+    if !engine.broker.tasks.remove(task_id) {
+        return None;
+    }
+    engine.broker.task_count.fetch_sub(1, Ordering::Relaxed);
+    // A worker cannot release the slot of a task it can no longer find.
+    release_queue_slot(&engine.admission, &task);
+    Some(task)
+}
+
+pub(crate) fn free_task(task_id: usize) {
+    Python::attach(|_| drop(remove_task(task_id)));
+}
+
+/// Frees a finished task that has no handle left, and logs its failure if
+/// nobody saw it.
+pub(crate) fn release_abandoned_task(task_id: usize) {
+    // Without an interpreter there is nothing left to release or to log with.
+    Python::try_attach(|py| {
+        let Some(task) = remove_task(task_id) else {
+            return;
+        };
+        if !task.report_failure.load(Ordering::Acquire) {
+            return;
         }
-        drop(task);
+        let error = match &*task.result.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(Err(TaskError::Cancelled)) | Some(Ok(_)) | None => return,
+            Some(Err(error)) => error.to_pyerr(py),
+        };
+        if let Err(error) = crate::py_api::report_lost_failure(py, &task.kind, error) {
+            error.write_unraisable(py, None);
+        }
     });
 }
 
@@ -887,17 +945,19 @@ pub(crate) fn get_slab_size() -> usize {
     engine.broker.task_count.load(Ordering::Relaxed)
 }
 
-pub(crate) fn set_autofree(task_id: usize) {
-    let engine = get_engine();
-    if let Some(task) = engine.broker.tasks.get(task_id) {
-        task.autofree.store(true, Ordering::Release);
-        let current_status = task.status.load(Ordering::Acquire);
-        if current_status == TaskStatus::Completed as u8
-            || current_status == TaskStatus::Failed as u8
-            || current_status == TaskStatus::Cancelled as u8
-        {
-            free_task(task_id);
-        }
+/// Gives up the only handle of a task. The engine frees it once it finishes.
+pub(crate) fn abandon_task(task_id: usize, report_failure: bool) {
+    let Some(task) = find_task(task_id) else {
+        return;
+    };
+    task.report_failure.store(report_failure, Ordering::Release);
+    let finished = {
+        let mut completion = task.completion();
+        completion.abandoned = true;
+        completion.finished
+    };
+    if finished {
+        release_abandoned_task(task_id);
     }
 }
 

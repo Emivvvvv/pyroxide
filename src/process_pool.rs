@@ -41,11 +41,34 @@ impl IpcWorker {
     }
 
     /// Kills the process immediately and waits until it is gone.
+    /// Also kills the programs that a task started, unless they detached.
     pub(crate) fn terminate(&mut self) {
+        // Once the worker has exited by itself, its process ID may be reused.
+        if matches!(self.child.try_wait(), Ok(None)) {
+            kill_process_tree(self.child.id());
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         #[cfg(unix)]
         cleanup_worker_shm(self.child.id());
+    }
+
+    /// Explains why the worker stopped answering, with its exit status if it is
+    /// already gone.
+    pub(crate) fn describe_loss(&mut self, reason: &str) -> String {
+        // The connection closes shortly before the process can be reaped.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    return format!("The isolated worker process crashed ({status})");
+                }
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                _ => return format!("The isolated worker process crashed: {reason}"),
+            }
+        }
     }
 
     /// Closes the connection, which tells an idle worker to exit normally.
@@ -74,6 +97,27 @@ impl Drop for IpcWorker {
             let _ = std::fs::remove_dir_all(socket_dir);
         }
     }
+}
+
+/// Kills a worker, which leads its own process group, and its descendants.
+#[cfg(unix)]
+fn kill_process_tree(worker_pid: u32) {
+    if let Ok(group) = libc::pid_t::try_from(worker_pid) {
+        // SAFETY: the worker is an unreaped child of this process, so its ID
+        // and the group it leads cannot belong to anyone else.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+}
+
+/// Windows has no process groups to kill, so its own tool walks the tree.
+#[cfg(windows)]
+fn kill_process_tree(worker_pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &worker_pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 struct SocketDirectoryGuard(Option<PathBuf>);
@@ -229,6 +273,20 @@ impl IsolatedProcessPool {
         self.spawn_new_worker()
     }
 
+    /// Acquires a worker that will hold its next task to a memory limit.
+    pub fn acquire_worker_with_memory_limit(&self, bytes: u64) -> Result<IpcWorker, String> {
+        let limit = crate::ipc::protocol::RequestMetadata::LimitMemory { bytes };
+        let mut worker = self.acquire_worker()?;
+        if send_registration_task(worker.stream()?, &limit, &[]).is_ok() {
+            return Ok(worker);
+        }
+        // Earlier tasks left it with too much memory, or it has just died.
+        worker.retire();
+        let mut worker = self.spawn_new_worker()?;
+        send_registration_task(worker.stream()?, &limit, &[])?;
+        Ok(worker)
+    }
+
     pub fn release_worker(&self, mut worker: IpcWorker) {
         if self.shutdown.load(Ordering::Acquire)
             || (get_max_tasks_per_worker() > 0 && worker.tasks_run >= get_max_tasks_per_worker())
@@ -285,6 +343,9 @@ impl IsolatedProcessPool {
         }
 
         cmd.args(["-m", "pyroxide.worker", "--socket", &socket_path]);
+        // Its own group lets `terminate` reach the programs that tasks start.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
         let mut child = cmd
             .spawn()

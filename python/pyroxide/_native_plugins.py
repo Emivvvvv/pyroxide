@@ -5,6 +5,8 @@ from typing import Any, Callable, Optional
 
 from ._ffi_proxy import DylibProxy
 from ._pyroxide import register_dylib, submit_dylib_batch, submit_dylib_task
+from ._task_calls import add_submission_methods
+from ._task_options import worker_limits
 from .types import TaskHandle
 
 
@@ -14,6 +16,8 @@ def dylib_task(
     ffi_sig: Optional[tuple] = None,
     *,
     isolated: bool = False,
+    timeout: Optional[float] = None,
+    memory_limit_bytes: Optional[int] = None,
 ):
     """
     Decorator that routes task payloads to a registered dynamic shared library (dylib)
@@ -26,7 +30,12 @@ def dylib_task(
         symbol_name: The function symbol to load from the dylib. Defaults to "pyroxide_plugin_run".
         ffi_sig: Optional FFI signature tuple, e.g. (['i32', 'i32'], 'i32')
         isolated: Set to True to run in an isolated worker process for crash isolation.
+        timeout: Seconds that one call may run before its isolated worker is
+            terminated and the task fails with ``TaskTimeoutError``.
+        memory_limit_bytes: Private memory that the isolated worker may use before
+            it is terminated and the task fails with ``TaskMemoryError``.
     """
+    options = worker_limits(isolated, timeout, memory_limit_bytes)
 
     def decorator(func: Callable[[Any], Any]) -> Callable[[Any], TaskHandle]:
         @functools.wraps(func)
@@ -41,6 +50,7 @@ def dylib_task(
                 ffi_sig=ffi_sig,
                 isolated=isolated,
                 queue_timeout_ms=queue_time,
+                options=options,
             )
             return TaskHandle(task_id)
 
@@ -55,10 +65,12 @@ def dylib_task(
                 ffi_sig=ffi_sig,
                 isolated=isolated,
                 queue_timeout_ms=queue_time,
+                options=options,
             )
             return [TaskHandle(task_id) for task_id in task_ids]
 
         setattr(wrapper, "batch", batch)
+        add_submission_methods(wrapper, isolated=isolated)
         return wrapper
 
     return decorator
@@ -72,14 +84,18 @@ def load_dylib(
     generate_stubs: bool = False,
     isolated: bool = False,
     free_fn_name: Optional[str] = None,
+    timeout: Optional[float] = None,
+    memory_limit_bytes: Optional[int] = None,
 ) -> DylibProxy:
     """
     Loads a registered dynamic shared library (dylib) and returns an object-oriented proxy
     allowing direct invocation of any C-ABI exported symbol on the background worker pool.
 
     ``lib_name`` is a registered name or a path to a shared library. A library that
-    cannot be loaded raises ``ValueError``.
+    cannot be loaded raises ``ValueError``. ``timeout`` and ``memory_limit_bytes``
+    apply to each call of an isolated proxy, as in ``dylib_task``.
     """
+    options = worker_limits(isolated, timeout, memory_limit_bytes)
     from pyroxide._pyroxide import get_dylib_path
 
     # 0. Treat an unregistered name as a library path, and report load errors here
@@ -109,7 +125,9 @@ def load_dylib(
     # 2. Create the proxy
     proxy_class_name = f"{lib_name.capitalize()}DylibProxy"
     ProxyClass = type(proxy_class_name, (DylibProxy,), {})
-    proxy = ProxyClass(lib_name, signatures=signatures, isolated=isolated)
+    proxy = ProxyClass(
+        lib_name, signatures=signatures, isolated=isolated, options=options
+    )
 
     # 3. Generate stubs if requested
     if generate_stubs:

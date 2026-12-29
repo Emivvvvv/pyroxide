@@ -1,8 +1,19 @@
 """Task handle public implementation."""
 
 import asyncio
+import math
 import sys
-from typing import Any, Callable, Generator, Generic, Optional, TypeVar
+import time
+from typing import (
+    Any,
+    Callable,
+    Generator,
+    Generic,
+    Iterable,
+    Iterator,
+    Optional,
+    TypeVar,
+)
 
 from ._async_waker import (
     _async_waiters,
@@ -11,9 +22,16 @@ from ._async_waker import (
     _pending_futures_lock,
     ensure_waker_registered,
 )
-from ._pyroxide import TaskCancelledError, get_status, wait_status
+from ._pyroxide import (
+    CompletionQueue,
+    TaskCancelledError,
+    abandon_task,
+    get_progress,
+    get_status,
+    wait_status,
+)
 
-__all__ = ["TaskHandle"]
+__all__ = ["TaskHandle", "as_completed"]
 
 for _waker_callable in (ensure_waker_registered, _cleanup_waker):
     _waker_callable.__module__ = __name__
@@ -43,6 +61,15 @@ class TaskHandle(Generic[R]):
             return "Failed"
         return get_status(self.task_id)
 
+    @property
+    def progress(self) -> Any:
+        """The latest value that the task passed to ``report_progress()``.
+
+        It is None before the first report, and again once ``result()`` or
+        ``close()`` has released the task.
+        """
+        return None if self._consumed else get_progress(self.task_id)
+
     def cancel(self) -> bool:
         """
         Attempts to prevent or terminate task execution.
@@ -50,7 +77,8 @@ class TaskHandle(Generic[R]):
         Pending tasks can be cancelled. Running isolated tasks can be
         terminated. Running in-process Python, native, and WASM tasks cannot
         be interrupted safely, so cancellation returns False and their real
-        result remains available.
+        result remains available. Python tasks can notice the attempt with
+        ``cancel_requested()`` and stop by themselves.
         """
         if self._error is not None:
             return False
@@ -173,21 +201,19 @@ class TaskHandle(Generic[R]):
 
     def close(self) -> None:
         """
-        Explicitly releases and frees the task memory in the Rust Slab.
+        Gives up the result. The engine frees the task once it has finished.
+
+        Closing also declares that a failure does not matter. If a handle is
+        dropped without a look at its result, a failure is logged instead.
         """
-        if getattr(self, "_consumed", False):
+        self._release(report_failure=False)
+
+    def _release(self, *, report_failure: bool) -> None:
+        if getattr(self, "_consumed", True):
             return
+        self._consumed = True
         try:
-            current_status = self.status
-            if current_status in ("Completed", "Failed", "Cancelled"):
-                from ._pyroxide import free_task
-
-                free_task(self.task_id)
-            else:
-                from ._pyroxide import set_autofree
-
-                set_autofree(self.task_id)
-            self._consumed = True
+            abandon_task(self.task_id, report_failure)
         except Exception:
             pass
 
@@ -198,22 +224,19 @@ class TaskHandle(Generic[R]):
         self.close()
 
     def __del__(self) -> None:
-        """
-        Garbage collection destructor.
-        Automatically frees the task memory in the Rust Slab when the Python handle is deleted/dropped.
-        """
-        self.close()
+        """Gives up the task, and has the engine log a failure nobody saw."""
+        self._release(report_failure=True)
 
 
 class InlineTaskHandle(TaskHandle[R]):
     """A finished handle for a task that ran inside an isolated worker."""
 
-    def __init__(self, function: Callable[..., R], args: tuple, kwargs: dict) -> None:
+    def __init__(self, call: Callable[[], R]) -> None:
         super().__init__(-1)
         self._consumed = True  # The engine holds nothing for this task.
         self._value: Optional[R] = None
         try:
-            self._value = function(*args, **kwargs)
+            self._value = call()
         except Exception as error:
             self._error = error
 
@@ -241,3 +264,42 @@ class InlineTaskHandle(TaskHandle[R]):
         self, timeout_sec: Optional[float] = None, consume: bool = True
     ) -> R:
         return self.result()
+
+
+def as_completed(
+    handles: Iterable[TaskHandle[R]], timeout_sec: Optional[float] = None
+) -> Iterator[TaskHandle[R]]:
+    """
+    Yields handles in the order in which their tasks finish.
+
+    Each handle is yielded once, and its ``result()`` returns or raises at once.
+    ``TimeoutError`` is raised if a task is still unfinished ``timeout_sec``
+    seconds after the call. The tasks themselves keep running.
+
+    This blocks the thread. Use ``asyncio.as_completed(handles)`` in an event loop.
+    """
+    if timeout_sec is not None and timeout_sec < 0:
+        raise ValueError("timeout_sec must be non-negative")
+    deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+    finished: list[TaskHandle[R]] = []
+    waiting: dict[int, TaskHandle[R]] = {}
+    queue = CompletionQueue()
+    for handle in dict.fromkeys(handles):
+        if handle._error is not None or isinstance(handle, InlineTaskHandle):
+            finished.append(handle)
+        else:
+            queue.watch(handle.task_id)
+            waiting[handle.task_id] = handle
+
+    def results() -> Iterator[TaskHandle[R]]:
+        yield from finished
+        while waiting:
+            timeout_ms = None
+            if deadline is not None:
+                timeout_ms = max(0, math.ceil((deadline - time.monotonic()) * 1000))
+            task_id = queue.next(timeout_ms)
+            if task_id is None:
+                raise TimeoutError(f"{len(waiting)} tasks are unfinished.")
+            yield waiting.pop(task_id)
+
+    return results()
