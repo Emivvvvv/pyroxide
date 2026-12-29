@@ -69,6 +69,8 @@ Read [Native shared-library plugins](native_plugins.md).
 
 - Need ordinary local background work? Start with `@task`.
 - Need multiple cores for Python on regular CPython? Use isolation.
+- Need to stop work that hangs or uses too much memory? Use isolation with
+  [limits](task_controls.md).
 - Need a portable, resource-bounded guest? Use WASM.
 - Already have reviewed native code or need a C ABI? Use a native plugin.
 - Need durable jobs or multiple hosts? Choose a different system; see

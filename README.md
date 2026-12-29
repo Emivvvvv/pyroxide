@@ -49,6 +49,8 @@ native execution for each workload.
 - **One lifecycle to operate.** Bounded admission, batches, async results,
   cancellation rules, statistics, fork safety, and explicit shutdown are part
   of the same engine.
+- **Tasks you can keep in check.** Stop work that hangs or uses too much memory,
+  limit how many tasks run at once, retry failures, and follow progress.
 - **Move toward native speed without redesigning the caller.** A task can start
   as Python and later move behind a WASM or native boundary while keeping the
   submit-and-result workflow.
@@ -112,23 +114,38 @@ Add `isolated=True` when CPU-bound Python needs another interpreter or when a
 trusted native crash must not take down the main application. Workers are
 reused, bounded, and recycled rather than spawned for every task.
 
-`tasks.py`:
-
 ```python
 from pyroxide import task
 
 @task(isolated=True)
 def calculate(value: int) -> int:
     return sum(i * i for i in range(value))
+
+if __name__ == "__main__":
+    print(calculate(1_000_000).result())
 ```
 
-`app.py`:
+### Limits, retries, and progress
 
 ```python
-from tasks import calculate
+from pyroxide import report_progress, task
 
-print(calculate(1_000_000).result())
+@task(isolated=True, timeout=30, max_concurrency=2, retries=3, retry_on=ConnectionError)
+def download(urls: list[str]) -> int:
+    for number, url in enumerate(urls, start=1):
+        fetch(url)
+        report_progress(number)
+    return len(urls)
+
+handle = download(urls)
+print(handle.progress)
 ```
+
+A task that passes its `timeout` is terminated together with the programs it
+started. `memory_limit_bytes` does the same for memory. Use `as_completed()` to
+handle results as they finish, `.map()` for input larger than the queue, and
+`await download.submit_async(urls)` to submit from a busy event loop. See
+[Limits, retries, and progress](https://emivvvvv.github.io/pyroxide/task_controls.html).
 
 ### WebAssembly
 
@@ -246,7 +263,9 @@ systems, and workloads where other tools win.
 - Pyroxide is embedded, not durable or distributed. Queued work is lost if the
   application process exits.
 - Pending tasks can be cancelled. Running isolated work can be terminated;
-  running in-process Python, WASM, or native work cannot be safely interrupted.
+  running in-process Python, WASM, or native work cannot be safely interrupted. An
+  in-process Python task can check `cancel_requested()` and stop itself.
+- Retries and progress live in memory, like the rest of the engine.
 - Native libraries have unrestricted access to the host process. Isolation can
   contain a native crash to a worker process, but it is not an OS security
   sandbox.

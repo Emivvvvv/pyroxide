@@ -8,7 +8,7 @@ solve different problems.
 | --- | --- |
 | One straightforward local thread or process pool | `concurrent.futures` |
 | One embedded API for Python threads, isolated processes, WASM, and native libraries | Pyroxide |
-| Durable jobs, retries, schedules, routing, or multi-host workers | Celery, RQ, Dramatiq, Temporal, or a managed queue |
+| Durable jobs, durable retries, schedules, routing, or multi-host workers | Celery, RQ, Dramatiq, Temporal, or a managed queue |
 | Distributed data or compute scheduling | Ray or Dask |
 | One stable native algorithm known at build time | PyO3, nanobind, Cython, or another direct extension |
 | A custom WASM host with its own imports and component model | Wasmtime or another dedicated host |
@@ -35,7 +35,9 @@ is a strong CPU-bound baseline on regular CPython.
 
 Use them when one pool and its future API are enough. Choose Pyroxide when the
 same application benefits from bounded task admission, integrated telemetry, or
-several execution modes behind one interface.
+several execution modes behind one interface. Pyroxide can also stop one task that
+hangs or uses too much memory; the standard process pool can only terminate all of
+its workers together.
 
 All process approaches pay serialization and IPC costs. Pyroxide's isolated
 mode reuses lazily created workers and routes large serialized frames through
@@ -46,7 +48,7 @@ zero-copy.
 
 Celery, RQ, Dramatiq, Temporal, and managed queue services are designed for work
 that outlives one application process. Depending on the system, they provide
-durability, retries, schedules, routing, monitoring, and workers on other hosts.
+durability, retries that survive a restart, schedules, routing, monitoring, and workers on other hosts.
 
 Pyroxide provides none of those durability guarantees. Its advantage is the
 opposite trade-off: no broker, no separate worker deployment, and no network hop

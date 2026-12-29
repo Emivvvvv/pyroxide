@@ -34,8 +34,13 @@ notification thread, registration, and cleanup. `types.py` retains the stable
 `TaskHandle` API and delegates waker operations to that owner.
 
 `_isolated_runtime.py` owns the Python side of isolated execution: the picklable
-call adapters, running a request in the worker, and carrying exceptions back. Its
-`in_worker` flag makes nested tasks run inline.
+call adapters, loading the caller's main module, running a request in the worker,
+and carrying exceptions back. Its `in_worker` flag makes nested tasks run inline.
+
+`_task_calls.py` owns what every submission shares: running `async def` functions,
+`submit_async()`, `map()`, and the log entry for a lost failure.
+`_task_options.py` validates decorator settings and turns them into the engine's
+`TaskOptions`.
 
 The facades explicitly re-export the established objects. They retain public
 module identity for introspection and documentation. Private modules do not
@@ -46,11 +51,14 @@ import their public facade, which prevents circular ownership.
 - `lib.rs` declares modules and the extension entry point.
 - `py_api.rs` validates Python inputs and exposes the PyO3 boundary.
 - `broker.rs` owns admission, task storage, statistics, and lifecycle state.
-- `task.rs` owns `Task`, `TaskStatus`, and typed `TaskKind` and `TaskError`.
-- `worker.rs` executes in-process work, coordinates isolated requests, and sends
-  each worker the plugins its tasks need.
+- `task.rs` owns `Task`, `TaskStatus`, typed `TaskKind` and `TaskError`, the shared
+  `TaskOptions`, concurrency limits, and what happens when a task finishes.
+- `worker.rs` executes in-process work, coordinates isolated requests, applies
+  retries and deadlines, and sends each worker the plugins its tasks need.
 - `process_pool.rs` owns isolated worker processes and how they exit.
-- `worker_process.rs` executes the isolated worker protocol.
+- `worker_process.rs` executes the isolated worker protocol and enforces memory
+  limits.
+- `memory.rs` measures the private memory of the current process.
 - `registry.rs` owns versioned WebAssembly and native registrations.
 - `backends/wasm.rs` and `backends/dylib/` own backend-specific execution.
 - `ipc/` owns protocol metadata, frame I/O, and shared-memory lifetime.

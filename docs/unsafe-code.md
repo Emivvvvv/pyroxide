@@ -23,8 +23,10 @@ Reviewers must verify:
 
 ### Operating-system calls
 
-Unix uses `poll`, `write`, `getppid`, `kill`, kqueue, and `shm_unlink`.
-Windows uses process handle APIs. File descriptors and handles must be live for
+Unix uses `poll`, `write`, `getppid`, `kill`, `sysconf`, kqueue,
+`proc_pid_rusage`, and `shm_unlink`. Windows uses process handle and memory
+information APIs. A process group is signalled only while its leader is an unreaped
+child. File descriptors and handles must be live for
 the call, initialized buffers must match their declared counts, and acquired
 handles must be closed exactly once.
 

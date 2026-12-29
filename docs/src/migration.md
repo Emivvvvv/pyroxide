@@ -23,6 +23,14 @@ production service.
 - **Awaiting:** `await handle` works. `result_async()` remains for timeouts.
 - **Nested tasks:** a `@task` called inside an isolated worker returns a handle, not
   the plain value. Add `.result()` to such calls.
+- **Failures nobody reads** are logged to the `pyroxide` logger when their handle is
+  dropped. Call `handle.close()` where a failure does not matter.
+- **Context variables:** in-process tasks see those of their caller, including
+  `scoped()` settings.
+- **`async def` tasks** return their result. Before, `result()` returned a coroutine
+  that never ran.
+- **Isolated workers on Unix** run in their own process groups. Ctrl-C no longer
+  reaches them directly, and cancelling a task also ends the programs it started.
 - **`load_dylib()`** raises `ValueError` for a library that cannot be loaded, instead
   of returning a proxy that fails on its first call.
 - **WASM limits** now cover all memories of a guest together, and its tables. Raise
