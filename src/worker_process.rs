@@ -1,6 +1,7 @@
 use crate::ipc::ShmemGuard;
 use crate::ipc::frame::{read_request, write_response};
 use crate::ipc::protocol::{FrameFlags, RequestMetadata};
+use crate::ipc::shmem::{decode_reference, encode_reference, response_name};
 use interprocess::local_socket::LocalSocketStream;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
@@ -164,26 +165,17 @@ pub fn start_worker_loop(socket_path: &str) -> Result<(), String> {
         };
 
         let request_shm = if flags.uses_shared_memory() {
-            let shm_name = match std::str::from_utf8(&payload_bytes) {
-                Ok(name) => name.to_owned(),
+            let opened = decode_reference(&payload_bytes)
+                .and_then(|(len, name)| ShmemGuard::open(name).map(|guard| (len, guard)))
+                .and_then(|(len, guard)| guard.data(len).map(|_| ()).map(|()| (len, guard)));
+            match opened {
+                Ok(opened) => Some(opened),
                 Err(error) => {
                     write_response(
                         &mut stream,
                         false,
                         FrameFlags::inline(),
-                        format!("Invalid SHM name: {error}").as_bytes(),
-                    )?;
-                    continue;
-                }
-            };
-            match ShmemGuard::open(&shm_name) {
-                Ok(shmem) => Some(shmem),
-                Err(error) => {
-                    write_response(
-                        &mut stream,
-                        false,
-                        FrameFlags::inline(),
-                        format!("Failed to open request SHM {shm_name}: {error}").as_bytes(),
+                        format!("Failed to read request shared memory: {error}").as_bytes(),
                     )?;
                     continue;
                 }
@@ -191,25 +183,14 @@ pub fn start_worker_loop(socket_path: &str) -> Result<(), String> {
         } else {
             None
         };
-        let actual_payload_slice: &[u8] = if let Some(guard) = request_shm.as_ref() {
-            let size = match crate::config::checked_ipc_len(
-                guard.len() as u64,
-                crate::config::get_max_ipc_frame_bytes(),
-                "shared-memory payload",
-            ) {
-                Ok(size) => size,
-                Err(error) => {
-                    write_response(&mut stream, false, FrameFlags::inline(), error.as_bytes())?;
-                    continue;
-                }
-            };
-            &guard.as_slice()[..size]
-        } else {
-            &payload_bytes
+        let actual_payload_slice: &[u8] = match request_shm.as_ref() {
+            Some((len, guard)) => guard.data(*len)?,
+            None => &payload_bytes,
         };
 
         // Process Task
-        let (mut success, mut response_bytes) = execute_worker_task(&meta, actual_payload_slice);
+        let (mut success, mut response_flags, mut response_bytes) =
+            execute_worker_task(&meta, actual_payload_slice);
 
         if let Err(error) = crate::config::checked_ipc_len(
             response_bytes.len() as u64,
@@ -217,24 +198,20 @@ pub fn start_worker_loop(socket_path: &str) -> Result<(), String> {
             "response",
         ) {
             success = false;
+            response_flags = FrameFlags::inline();
             response_bytes = error.into_bytes();
         }
 
         let use_shm = success && response_bytes.len() >= crate::config::get_shm_threshold();
-        let mut response_flags = FrameFlags::inline();
         let mut actual_response = response_bytes.clone();
         let mut shm_to_keep: Option<ShmemGuard> = None;
 
         if use_shm {
-            let shm_name = format!(
-                "pyroxide_shm_res_{}_{}",
-                std::process::id(),
-                rand::random::<u32>()
-            );
+            let shm_name = response_name();
             match ShmemGuard::create(response_bytes.len(), &shm_name) {
                 Ok(shmem) if shmem.copy_from_slice(&response_bytes).is_ok() => {
                     response_flags = FrameFlags::shared_memory();
-                    actual_response = shm_name.into_bytes();
+                    actual_response = encode_reference(response_bytes.len(), &shm_name);
                     shm_to_keep = Some(shmem);
                 }
                 Ok(_) | Err(_) => {}
@@ -254,44 +231,26 @@ pub fn start_worker_loop(socket_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn execute_worker_task(meta: &RequestMetadata, payload: &[u8]) -> (bool, Vec<u8>) {
+fn execute_worker_task(meta: &RequestMetadata, payload: &[u8]) -> (bool, FrameFlags, Vec<u8>) {
+    if matches!(meta, RequestMetadata::Python) {
+        let result = Python::attach(|py| -> PyResult<(bool, Vec<u8>)> {
+            PyModule::import(py, "pyroxide._isolated_runtime")?
+                .call_method1("run_task", (PyBytes::new(py, payload),))?
+                .extract()
+        });
+        return match result {
+            Ok((true, bytes)) => (true, FrameFlags::inline(), bytes),
+            Ok((false, bytes)) => (false, FrameFlags::pickled_exception(), bytes),
+            Err(error) => (false, FrameFlags::inline(), error.to_string().into_bytes()),
+        };
+    }
+    let (success, bytes) = execute_plugin_request(meta, payload);
+    (success, FrameFlags::inline(), bytes)
+}
+
+fn execute_plugin_request(meta: &RequestMetadata, payload: &[u8]) -> (bool, Vec<u8>) {
     match meta {
-        RequestMetadata::Python => {
-            // Python Callable Task
-            let result = Python::attach(|py| -> PyResult<Vec<u8>> {
-                let pickle = PyModule::import(py, "pickle")?;
-                let tuple: Bound<'_, pyo3::types::PyTuple> = pickle
-                    .call_method1("loads", (PyBytes::new(py, payload),))?
-                    .extract()?;
-
-                let func = tuple.get_item(0)?;
-                let arg = tuple.get_item(1)?;
-
-                match func.call1((arg,)) {
-                    Ok(val) => {
-                        let pickled_val = pickle.call_method1("dumps", (val,))?;
-                        let bytes: Vec<u8> = pickled_val.extract()?;
-                        Ok(bytes)
-                    }
-                    Err(err) => {
-                        let tb_str = match err.traceback(py) {
-                            Some(tb) => tb
-                                .format()
-                                .unwrap_or_else(|_| "No traceback available".to_string()),
-                            None => "No traceback available".to_string(),
-                        };
-                        Err(pyo3::exceptions::PyValueError::new_err(format!(
-                            "{err}\n\nOriginal Background Traceback:\n{tb_str}"
-                        )))
-                    }
-                }
-            });
-
-            match result {
-                Ok(bytes) => (true, bytes),
-                Err(err) => (false, err.to_string().into_bytes()),
-            }
-        }
+        RequestMetadata::Python => (false, b"Not a plugin request".to_vec()),
         RequestMetadata::Wasm {
             module,
             function,

@@ -180,7 +180,7 @@ def test_wasm_labels_and_host_metadata_keep_cold_warm_and_scheduler_paths_distin
     ]
     assert labels[0].execution_model != labels[1].execution_model
     assert labels[1].execution_model != labels[2].execution_model
-    assert settings.pyroxide_wasmtime_version == "36.0.12"
+    assert settings.pyroxide_wasmtime_version == "36.0.25"
     assert settings.epoch_interruption is True
     assert plugin_backends.extism_compatible_with_guest_abi() is False
     assert plugin_backends.extism_exclusion_reason()

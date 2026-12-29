@@ -33,6 +33,10 @@ WebAssembly implementation is split similarly:
 notification thread, registration, and cleanup. `types.py` retains the stable
 `TaskHandle` API and delegates waker operations to that owner.
 
+`_isolated_runtime.py` owns the Python side of isolated execution: the picklable
+call adapters, running a request in the worker, and carrying exceptions back. Its
+`in_worker` flag makes nested tasks run inline.
+
 The facades explicitly re-export the established objects. They retain public
 module identity for introspection and documentation. Private modules do not
 import their public facade, which prevents circular ownership.
@@ -42,9 +46,10 @@ import their public facade, which prevents circular ownership.
 - `lib.rs` declares modules and the extension entry point.
 - `py_api.rs` validates Python inputs and exposes the PyO3 boundary.
 - `broker.rs` owns admission, task storage, statistics, and lifecycle state.
-- `task.rs` owns `Task`, `TaskStatus`, and typed `TaskKind`.
-- `worker.rs` executes in-process work and coordinates isolated requests.
-- `process_pool.rs` owns isolated worker processes and registry synchronization.
+- `task.rs` owns `Task`, `TaskStatus`, and typed `TaskKind` and `TaskError`.
+- `worker.rs` executes in-process work, coordinates isolated requests, and sends
+  each worker the plugins its tasks need.
+- `process_pool.rs` owns isolated worker processes and how they exit.
 - `worker_process.rs` executes the isolated worker protocol.
 - `registry.rs` owns versioned WebAssembly and native registrations.
 - `backends/wasm.rs` and `backends/dylib/` own backend-specific execution.

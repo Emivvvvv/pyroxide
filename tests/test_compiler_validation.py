@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -60,15 +61,20 @@ def test_published_library_replaces_destination_atomically(tmp_path):
     compiled.write_bytes(b"new")
     destination = tmp_path / "cache"
     destination.mkdir()
-    (destination / "plugin.so").write_bytes(b"old")
 
-    result = native_compile._publish_library(
-        str(compiled), str(destination), "plugin.so"
-    )
+    def publish(build):
+        path = native_compile._publish_library(
+            str(compiled), str(destination), "plugin", build
+        )
+        return Path(path)
 
-    assert result == str(destination / "plugin.so")
-    assert (destination / "plugin.so").read_bytes() == b"new"
-    assert not list(destination.glob(".plugin.so.*"))
+    first = publish("source")
+    first.write_bytes(b"old")
+
+    assert publish("source") == first
+    assert first.read_bytes() == b"new"
+    assert publish("other source") != first
+    assert len(list(destination.iterdir())) == 2
 
 
 def test_wasm_compiler_commands_use_configured_timeout(monkeypatch):

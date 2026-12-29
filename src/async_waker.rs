@@ -72,11 +72,6 @@ pub(crate) fn notify_waker(_task_id: usize) {
     }
 }
 
-#[cfg(not(unix))]
-pub(crate) fn notify_waker(_task_id: usize) {
-    // Windows uses the executor-backed async wait path.
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

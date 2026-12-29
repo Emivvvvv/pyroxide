@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from typing import Any, Optional
+from typing import Any, Callable, Generator, Generic, Optional, TypeVar
 
 from ._async_waker import (
     _async_waiters,
@@ -11,7 +11,7 @@ from ._async_waker import (
     _pending_futures_lock,
     ensure_waker_registered,
 )
-from ._pyroxide import get_status, wait_status
+from ._pyroxide import TaskCancelledError, get_status, wait_status
 
 __all__ = ["TaskHandle"]
 
@@ -20,10 +20,18 @@ for _waker_callable in (ensure_waker_registered, _cleanup_waker):
 del _waker_callable
 
 
-class TaskHandle:
+R = TypeVar("R")
+
+
+class TaskHandle(Generic[R]):
+    """A submitted task. Call ``result()`` or ``await`` it for the outcome."""
+
     def __init__(self, task_id: int) -> None:
         self.task_id: int = task_id
         self._consumed: bool = False
+        # A raised exception refers to its caller's frames, and so to this
+        # handle. Keeping it here, not in the engine, lets Python collect both.
+        self._error: Optional[BaseException] = None
 
     def __repr__(self) -> str:
         return f"<TaskHandle id={self.task_id}>"
@@ -31,6 +39,8 @@ class TaskHandle:
     @property
     def status(self) -> str:
         """Queries the current status from the Rust Slab."""
+        if self._error is not None:
+            return "Failed"
         return get_status(self.task_id)
 
     def cancel(self) -> bool:
@@ -42,6 +52,8 @@ class TaskHandle:
         be interrupted safely, so cancellation returns False and their real
         result remains available.
         """
+        if self._error is not None:
+            return False
         from ._pyroxide import cancel_task
 
         return cancel_task(self.task_id)
@@ -51,8 +63,10 @@ class TaskHandle:
     ) -> str:
         """
         Blocks the Python runtime until the background Rust worker completes the task.
-        Uses native Rust condvar signal to sleep with 0% CPU usage.
+        Uses native Rust condvar signals, and still responds to Ctrl-C.
         """
+        if self._error is not None:
+            return "Failed"
         if timeout_sec is not None:
             if timeout_sec < 0:
                 raise ValueError("timeout_sec must be non-negative")
@@ -62,34 +76,54 @@ class TaskHandle:
         current_status: str = wait_status(self.task_id, timeout_ms)
 
         if current_status == "Cancelled":
-            raise RuntimeError("Task cancelled")
+            raise TaskCancelledError("Task cancelled")
 
         if timeout_sec is not None and current_status not in ("Completed", "Failed"):
             raise TimeoutError(f"Task {self.task_id} timed out.")
 
         return current_status
 
-    def result(self, timeout_sec: Optional[float] = None, consume: bool = True) -> Any:
+    def result(self, timeout_sec: Optional[float] = None, consume: bool = True) -> R:
         """
         Blocks until the task is complete, then returns the result.
-        If the task failed, raises the exception encountered.
+        If the task raised an exception, raises that same exception. Its
+        ``__cause__`` holds the worker traceback when the task was isolated.
+        A cancelled task raises ``TaskCancelledError``.
 
         Args:
             timeout_sec: Maximum time in seconds to wait.
             consume: If True, automatically evicts the task from the Rust Slab once retrieved.
         """
-        self.wait(timeout_sec=timeout_sec)
+        status = self.wait(timeout_sec=timeout_sec)
+        if self._error is not None:
+            raise self._error
         from ._pyroxide import free_task, get_result
 
-        res = get_result(self.task_id)
+        try:
+            res = get_result(self.task_id)
+        except Exception as error:
+            # An unknown task ID also raises here, but it has no failure to keep.
+            if status == "Failed":
+                self._error = error
+                free_task(self.task_id)
+                self._consumed = True
+            raise
         if consume:
             free_task(self.task_id)
             self._consumed = True
-        return res
+        return self._convert(res)
+
+    def _convert(self, value: Any) -> R:
+        """Converts the engine's value. Typed handles override this."""
+        return value
+
+    def __await__(self) -> Generator[Any, None, R]:
+        """Supports ``value = await handle``."""
+        return self.result_async().__await__()
 
     async def result_async(
         self, timeout_sec: Optional[float] = None, consume: bool = True
-    ) -> Any:
+    ) -> R:
         """
         Asynchronously awaits the task result, yielding control to the event loop.
 
@@ -157,7 +191,7 @@ class TaskHandle:
         except Exception:
             pass
 
-    def __enter__(self) -> "TaskHandle":
+    def __enter__(self) -> "TaskHandle[R]":
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
@@ -169,3 +203,41 @@ class TaskHandle:
         Automatically frees the task memory in the Rust Slab when the Python handle is deleted/dropped.
         """
         self.close()
+
+
+class InlineTaskHandle(TaskHandle[R]):
+    """A finished handle for a task that ran inside an isolated worker."""
+
+    def __init__(self, function: Callable[..., R], args: tuple, kwargs: dict) -> None:
+        super().__init__(-1)
+        self._consumed = True  # The engine holds nothing for this task.
+        self._value: Optional[R] = None
+        try:
+            self._value = function(*args, **kwargs)
+        except Exception as error:
+            self._error = error
+
+    def __repr__(self) -> str:
+        return f"<TaskHandle inline status={self.status}>"
+
+    @property
+    def status(self) -> str:
+        return "Completed" if self._error is None else "Failed"
+
+    def cancel(self) -> bool:
+        return False
+
+    def wait(
+        self, poll_interval_ms: int = 10, timeout_sec: Optional[float] = None
+    ) -> str:
+        return self.status
+
+    def result(self, timeout_sec: Optional[float] = None, consume: bool = True) -> R:
+        if self._error is not None:
+            raise self._error
+        return self._value  # type: ignore[return-value]
+
+    async def result_async(
+        self, timeout_sec: Optional[float] = None, consume: bool = True
+    ) -> R:
+        return self.result()

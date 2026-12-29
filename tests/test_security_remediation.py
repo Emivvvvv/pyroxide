@@ -181,28 +181,6 @@ def test_cancelled_task_wait_runtime_error():
         handle.wait(timeout_sec=1.0)
 
 
-def test_compilation_lock_self_healing():
-    import tempfile
-
-    from pyroxide.plugins import CrossProcessLock
-
-    with tempfile.TemporaryDirectory() as tempdir:
-        lock_dir = os.path.join(tempdir, "my_lock")
-        # Manually create stale lock directory with a non-existent PID
-        os.makedirs(lock_dir)
-        pid_file = os.path.join(lock_dir, "owner.pid")
-        with open(pid_file, "w") as f:
-            # PID 999999 is highly unlikely to be running
-            f.write("999999")
-
-        # Attempt to acquire lock. It should detect dead PID, remove it, and succeed
-        lock2 = CrossProcessLock(lock_dir, timeout=2.0)
-        assert lock2.acquire() is True
-
-        # Clean up
-        lock2.release()
-
-
 def test_task_group_cancellation_filtering():
     @task
     def failing_task(x):
@@ -224,7 +202,7 @@ def test_task_group_cancellation_filtering():
         exceptions = exc_info.value.exceptions
         # Root error should be present
         assert any(
-            isinstance(e, RuntimeError) and "Root error" in str(e) for e in exceptions
+            isinstance(e, ValueError) and "Root error" in str(e) for e in exceptions
         )
         # Sibling task cancellation errors should be filtered out to reduce noise
         assert not any(
@@ -316,7 +294,7 @@ def test_shared_memory_no_leaks():
     if os.path.exists("/dev/shm"):
         time.sleep(0.1)  # Give OS a millisecond to delete unlinked file descriptors
         shm_after = set(os.listdir("/dev/shm"))
-        leaked = [f for f in shm_after if f not in shm_before and "pyroxide_shm" in f]
+        leaked = [f for f in shm_after if f not in shm_before and f.startswith("pyrox_re")]
         assert len(leaked) == 0, f"SHM segments leaked in /dev/shm: {leaked}"
 
 
@@ -341,13 +319,11 @@ def test_unregister_dylib():
     # Now unregister it
     unregister_dylib("temp_unregister_lib")
 
-    # Loading and calling it again should raise an error because it is unregistered
-    lib2 = load_dylib(
-        "temp_unregister_lib",
-        signatures={"multiply_numbers": {"args": ["i32", "i32"], "ret": "i32"}},
-    )
-    with pytest.raises(RuntimeError):
-        lib2.multiply_numbers(6, 7).result()
+    # The old proxy fails, and the name can no longer be loaded
+    with pytest.raises(RuntimeError, match="not registered"):
+        lib.multiply_numbers(6, 7).result()
+    with pytest.raises(ValueError, match="Failed to load dynamic library"):
+        load_dylib("temp_unregister_lib")
 
 
 def test_custom_deallocator():

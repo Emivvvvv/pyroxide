@@ -66,7 +66,7 @@ def test_failure_propagation():
         raise ValueError("Custom failure message")
 
     h = failing_task(None)
-    with pytest.raises(RuntimeError, match="Custom failure message"):
+    with pytest.raises(ValueError, match="Custom failure message"):
         h.result(timeout_sec=5.0, consume=False)
     assert h.status == "Failed"
 

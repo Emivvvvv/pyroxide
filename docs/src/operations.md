@@ -24,7 +24,7 @@ are process-global unless documented as scoped.
 | `PYROXIDE_WORKER_STARTUP_TIMEOUT_SEC` | Isolated worker startup timeout | `5` |
 | `PYROXIDE_IDLE_TIMEOUT_SEC` | Idle time before eligible worker reaping | `60` |
 | `PYROXIDE_MIN_WORKERS` | Existing idle workers protected from reaping | `0` |
-| `PYROXIDE_WASM_MEMORY_LIMIT_BYTES` | Per-invocation WASM memory limit | `104857600` |
+| `PYROXIDE_WASM_MEMORY_LIMIT_BYTES` | Per-invocation limit for all WASM memories together, and again for tables | `104857600` |
 | `PYROXIDE_WASM_TIMEOUT_MS` | WASM epoch deadline | `1000` |
 | `PYROXIDE_WASM_TICK_MS` | Epoch increment interval | `10` |
 | `PYROXIDE_CACHE_DIR` | Native compiler cache | `~/.pyroxide/cache` |
@@ -104,8 +104,9 @@ broker or WebAssembly runtime inherited across `fork()` raises
 `ForkSafetyError`. Spawn-based child processes can initialize their own runtime
 normally.
 
-Do not recursively submit isolated Pyroxide tasks from an isolated worker. The
-worker executes its decorated Python callable directly to avoid a nested broker.
+A `@task` called inside an isolated worker runs inline and returns a finished
+handle, so nested calls add no parallelism. See
+[Isolated worker processes](isolated_workers.md#tasks-that-call-other-tasks).
 
 ## Security checklist
 

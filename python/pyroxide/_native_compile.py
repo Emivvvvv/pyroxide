@@ -1,5 +1,7 @@
 """Native compiler discovery, locking, caching, and invocation."""
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -7,7 +9,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Dict, Optional
+from typing import Any, Dict, Mapping, Optional, Union
 
 from ._pyroxide import register_dylib
 
@@ -20,6 +22,34 @@ __all__ = [
 ]
 
 _compile_lock = threading.Lock()
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _try_lock(fd: int) -> bool:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _try_lock(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    def _unlock(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _cache_dir() -> str:
@@ -44,7 +74,22 @@ def _acquire_compilation_locks(lock: "CrossProcessLock") -> None:
         raise
 
 
-def _publish_library(compiled_path: str, cache_dir: str, lib_name: str) -> str:
+def _library_extension() -> str:
+    return {"darwin": "dylib", "win32": "dll"}.get(sys.platform, "so")
+
+
+def _library_name(name: str) -> str:
+    prefix = "" if sys.platform == "win32" else "lib"
+    return f"{prefix}{name}.{_library_extension()}"
+
+
+def _publish_library(compiled_path: str, cache_dir: str, name: str, build: object) -> str:
+    """Copies a library into the cache under a name unique to its build inputs.
+
+    Applications share the cache, so a name alone could refer to other code.
+    """
+    digest = hashlib.sha256(repr(build).encode()).hexdigest()[:16]
+    lib_name = _library_name(f"{name}-{digest}")
     os.makedirs(cache_dir, exist_ok=True)
     dest_path = os.path.join(cache_dir, lib_name)
     fd, temp_path = tempfile.mkstemp(prefix=f".{lib_name}.", dir=cache_dir)
@@ -61,79 +106,44 @@ def _publish_library(compiled_path: str, cache_dir: str, lib_name: str) -> str:
 
 
 class CrossProcessLock:
-    def __init__(self, lock_path: str, timeout: float = 60.0):
+    """An exclusive file lock that the operating system releases on exit.
+
+    Args:
+        lock_path: Lock file to create. It is left in place after release.
+        timeout: Seconds to wait, or None to wait until the holder finishes.
+    """
+
+    def __init__(self, lock_path: str, timeout: Optional[float] = None):
         self.lock_path = lock_path
         self.timeout = timeout
-        self.locked = False
+        self._fd: Optional[int] = None
 
-    def _is_pid_running(self, pid: int) -> bool:
-        if sys.platform == "win32":
-            try:
-                import ctypes
+    @property
+    def locked(self) -> bool:
+        return self._fd is not None
 
-                handle = ctypes.windll.kernel32.OpenProcess(0x0400, False, pid)
-                if handle:
-                    ctypes.windll.kernel32.CloseHandle(handle)
-                    return True
-                return ctypes.windll.kernel32.GetLastError() == 5  # Access Denied
-            except Exception:
-                return True  # Fallback to safe
-        else:
-            try:
-                os.kill(pid, 0)
-                return True
-            except OSError:
-                return False
-
-    def acquire(self):
-        start = time.time()
-        parent_dir = os.path.dirname(self.lock_path)
-        os.makedirs(parent_dir, exist_ok=True)
-        pid_file = os.path.join(self.lock_path, "owner.pid")
-        my_pid = os.getpid()
-        while True:
-            try:
-                os.mkdir(self.lock_path)
-                with open(pid_file, "w") as f:
-                    f.write(str(my_pid))
-                self.locked = True
-                return True
-            except FileExistsError:
-                try:
-                    with open(pid_file, "r") as f:
-                        owner_pid = int(f.read().strip())
-                except (OSError, ValueError):
-                    owner_pid = None
-
-                if owner_pid is not None and not self._is_pid_running(owner_pid):
-                    try:
-                        os.remove(pid_file)
-                    except OSError:
-                        pass
-                    try:
-                        os.rmdir(self.lock_path)
-                    except OSError:
-                        pass
-                    continue
-
-                if time.time() - start > self.timeout:
+    def acquire(self) -> bool:
+        os.makedirs(os.path.dirname(self.lock_path) or ".", exist_ok=True)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        try:
+            while not _try_lock(fd):
+                if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError(
                         f"Timeout waiting for compilation lock at {self.lock_path}"
                     )
                 time.sleep(0.05)
+        except BaseException:
+            os.close(fd)
+            raise
+        self._fd = fd
+        return True
 
-    def release(self):
-        if self.locked:
-            pid_file = os.path.join(self.lock_path, "owner.pid")
-            try:
-                os.remove(pid_file)
-            except OSError:
-                pass
-            try:
-                os.rmdir(self.lock_path)
-            except OSError:
-                pass
-            self.locked = False
+    def release(self) -> None:
+        if self._fd is not None:
+            fd, self._fd = self._fd, None
+            _unlock(fd)
+            os.close(fd)
 
 
 class CompilerNotFoundError(RuntimeError):
@@ -156,8 +166,19 @@ def _check_compilation_enabled() -> None:
         raise PermissionError("On-the-fly compilation is disabled in this environment.")
 
 
+def _dependency_spec(spec: Union[str, Dict[str, Any]]) -> str:
+    """Formats a version or a table such as ``{"version": "1", "features": [...]}``."""
+    if isinstance(spec, dict):
+        # JSON scalars and string arrays are also valid TOML values.
+        fields = (f"{key} = {json.dumps(value)}" for key, value in spec.items())
+        return "{ " + ", ".join(fields) + " }"
+    return json.dumps(spec)
+
+
 def compile_rust(
-    name: str, source_code: str, dependencies: Optional[Dict[str, str]] = None
+    name: str,
+    source_code: str,
+    dependencies: Optional[Mapping[str, Union[str, Dict[str, Any]]]] = None,
 ) -> str:
     """
     Compiles Rust source code on-the-fly into a dynamic shared library (.so / .dylib / .dll),
@@ -173,7 +194,8 @@ def compile_rust(
 
             - ``pyroxide_plugin_run(ptr, len, out_len) -> *mut u8``
             - ``pyroxide_plugin_free(ptr, len)``
-        dependencies: Optional dict of Cargo dependencies, e.g. ``{"serde": "1.0"}``.
+        dependencies: Optional dict of Cargo dependencies, e.g. ``{"serde": "1.0"}`` or
+            ``{"serde": {"version": "1.0", "features": ["derive"]}}``.
 
     Returns:
         Absolute path to the compiled shared library file.
@@ -193,7 +215,7 @@ def compile_rust(
     _verify_compiler("cargo")
 
     cache_dir = _cache_dir()
-    lock_path = os.path.join(cache_dir, "compile.lock")
+    lock_path = os.path.join(cache_dir, "compile.flock")
     lock = CrossProcessLock(lock_path)
     _acquire_compilation_locks(lock)
 
@@ -221,9 +243,14 @@ def compile_rust(
 
         # Add dependencies
         if dependencies:
-            cargo_content += "\n[dependencies]\n"
-            for dep, ver in dependencies.items():
-                cargo_content += f'{dep} = "{ver}"\n'
+            # ``cargo init`` already wrote an empty [dependencies] table.
+            entries = "".join(
+                f"{crate} = {_dependency_spec(spec)}\n"
+                for crate, spec in dependencies.items()
+            )
+            cargo_content = cargo_content.replace(
+                "[dependencies]\n", f"[dependencies]\n{entries}", 1
+            )
 
         with open(cargo_toml_path, "w") as f:
             f.write(cargo_content)
@@ -245,20 +272,16 @@ def compile_rust(
             raise RuntimeError(f"Cargo build failed:\n{res.stderr}\n{res.stdout}")
 
         # Find compiled library
-        lib_ext = "dylib" if sys.platform == "darwin" else "so"
-        if sys.platform == "win32":
-            lib_ext = "dll"
-
-        lib_name = f"lib{name}.{lib_ext}"
-        if sys.platform == "win32":
-            lib_name = f"{name}.{lib_ext}"
+        lib_name = _library_name(name)
 
         compiled_path = os.path.join(temp_dir, "target", "release", lib_name)
         if not os.path.exists(compiled_path):
             raise FileNotFoundError(f"Compiled library not found at: {compiled_path}")
 
         # Copy to persistent cache directory
-        dest_path = _publish_library(compiled_path, cache_dir, lib_name)
+        dest_path = _publish_library(
+            compiled_path, cache_dir, name, ("rust", source_code, dependencies)
+        )
 
         # Register dylib with the Rust core engine
         register_dylib(name, dest_path)
@@ -288,7 +311,7 @@ def compile_c(name: str, source_code: str) -> str:
     _verify_compiler(cc)
 
     cache_dir = _cache_dir()
-    lock_path = os.path.join(cache_dir, "compile.lock")
+    lock_path = os.path.join(cache_dir, "compile.flock")
     lock = CrossProcessLock(lock_path)
     _acquire_compilation_locks(lock)
 
@@ -297,16 +320,10 @@ def compile_c(name: str, source_code: str) -> str:
         src_path = os.path.join(temp_dir, f"{name}.c")
         with open(src_path, "w") as f:
             f.write(source_code)
-        lib_ext = "dylib" if sys.platform == "darwin" else "so"
-        if sys.platform == "win32":
-            lib_ext = "dll"
-
-        lib_name = f"lib{name}.{lib_ext}"
-        if sys.platform == "win32":
-            lib_name = f"{name}.{lib_ext}"
+        lib_name = _library_name(name)
         compiled_path = os.path.join(temp_dir, lib_name)
 
-        cmd = [cc, "-shared", "-o", compiled_path, "-fPIC", src_path]
+        cmd = [cc, "-O2", "-shared", "-o", compiled_path, "-fPIC", src_path]
         res = subprocess.run(
             cmd,
             capture_output=True,
@@ -320,7 +337,9 @@ def compile_c(name: str, source_code: str) -> str:
             raise FileNotFoundError(f"Compiled C library not found at: {compiled_path}")
 
         # Copy to persistent cache directory
-        dest_path = _publish_library(compiled_path, cache_dir, lib_name)
+        dest_path = _publish_library(
+            compiled_path, cache_dir, name, ("c", cc, source_code)
+        )
 
         register_dylib(name, dest_path)
         return dest_path
@@ -348,7 +367,7 @@ def compile_zig(name: str, source_code: str) -> str:
     _verify_compiler("zig")
 
     cache_dir = _cache_dir()
-    lock_path = os.path.join(cache_dir, "compile.lock")
+    lock_path = os.path.join(cache_dir, "compile.flock")
     lock = CrossProcessLock(lock_path)
     _acquire_compilation_locks(lock)
 
@@ -370,13 +389,7 @@ def compile_zig(name: str, source_code: str) -> str:
         if res.returncode != 0:
             raise RuntimeError(f"Zig compilation failed:\n{res.stderr}\n{res.stdout}")
 
-        lib_ext = "dylib" if sys.platform == "darwin" else "so"
-        if sys.platform == "win32":
-            lib_ext = "dll"
-
-        lib_name = f"lib{name}.{lib_ext}"
-        if sys.platform == "win32":
-            lib_name = f"{name}.{lib_ext}"
+        lib_name = _library_name(name)
 
         compiled_path = os.path.join(temp_dir, lib_name)
         if not os.path.exists(compiled_path):
@@ -385,7 +398,9 @@ def compile_zig(name: str, source_code: str) -> str:
             )
 
         # Copy to persistent cache directory
-        dest_path = _publish_library(compiled_path, cache_dir, lib_name)
+        dest_path = _publish_library(
+            compiled_path, cache_dir, name, ("zig", source_code)
+        )
 
         register_dylib(name, dest_path)
         return dest_path

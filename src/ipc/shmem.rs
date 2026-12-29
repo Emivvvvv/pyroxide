@@ -1,5 +1,52 @@
 use shared_memory::{Shmem, ShmemConf};
 
+const LENGTH_PREFIX_BYTES: usize = 8;
+
+/// Builds a unique segment name. macOS rejects names longer than 31 bytes.
+pub(crate) fn request_name() -> String {
+    format!(
+        "pyrox_req_{}_{:08x}",
+        std::process::id(),
+        rand::random::<u32>()
+    )
+}
+
+pub(crate) fn response_name_prefix(pid: u32) -> String {
+    format!("pyrox_res_{pid}_")
+}
+
+pub(crate) fn response_name() -> String {
+    format!(
+        "{}{:08x}",
+        response_name_prefix(std::process::id()),
+        rand::random::<u32>()
+    )
+}
+
+/// Encodes the frame body that points at a segment: exact data length, then name.
+///
+/// The length is explicit because macOS and Windows round a mapping up to whole
+/// pages, so the size seen by the opener is not the size of the data.
+pub(crate) fn encode_reference(len: usize, name: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(LENGTH_PREFIX_BYTES + name.len());
+    bytes.extend_from_slice(&(len as u64).to_be_bytes());
+    bytes.extend_from_slice(name.as_bytes());
+    bytes
+}
+
+pub(crate) fn decode_reference(bytes: &[u8]) -> Result<(usize, &str), String> {
+    let (len, name) = bytes
+        .split_first_chunk::<LENGTH_PREFIX_BYTES>()
+        .ok_or_else(|| "Truncated shared-memory reference".to_string())?;
+    let len = crate::config::checked_ipc_len(
+        u64::from_be_bytes(*len),
+        crate::config::get_max_ipc_frame_bytes(),
+        "shared-memory frame",
+    )?;
+    let name = std::str::from_utf8(name).map_err(|e| format!("Invalid SHM name: {e}"))?;
+    Ok((len, name))
+}
+
 pub(crate) struct ShmemGuard {
     shm: Option<Shmem>,
 }
@@ -39,7 +86,17 @@ impl ShmemGuard {
         self.shm.as_ref().map_or(0, Shmem::len)
     }
 
-    pub(crate) fn as_slice(&self) -> &[u8] {
+    /// Returns the first `len` bytes, or an error if the mapping is smaller.
+    pub(crate) fn data(&self, len: usize) -> Result<&[u8], String> {
+        self.as_slice().get(..len).ok_or_else(|| {
+            format!(
+                "Shared memory size {} is smaller than its declared length {len}",
+                self.len()
+            )
+        })
+    }
+
+    fn as_slice(&self) -> &[u8] {
         if let Some(ref shm) = self.shm {
             // SAFETY: `shm` owns a mapping valid for exactly `shm.len()` bytes.
             unsafe { std::slice::from_raw_parts(shm.as_ptr(), shm.len()) }
@@ -57,15 +114,15 @@ impl ShmemGuard {
     }
 
     pub(crate) fn copy_from_slice(&self, data: &[u8]) -> Result<(), String> {
-        if self.len() != data.len() {
+        if self.len() < data.len() {
             return Err(format!(
-                "Shared memory size {} does not match payload size {}",
+                "Shared memory size {} is smaller than payload size {}",
                 self.len(),
                 data.len()
             ));
         }
         // SAFETY: the shared-memory mapping is valid for `self.len()` bytes,
-        // and the source slice is non-overlapping and has the same length.
+        // which is at least `data.len()`, and the slices do not overlap.
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.as_ptr(), data.len());
         }
@@ -89,5 +146,37 @@ fn unlink_name(os_id: &str) {
         unsafe {
             libc::shm_unlink(c_name.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_excludes_page_rounding() {
+        let name = request_name();
+        // Stand-in for a platform that rounds the mapping up to a full page.
+        let created = ShmemGuard::create(4096, &name).unwrap();
+        created.copy_from_slice(b"exact").unwrap();
+        let reference = encode_reference(5, &name);
+
+        let (len, decoded_name) = decode_reference(&reference).unwrap();
+        let opened = ShmemGuard::open(decoded_name).unwrap();
+        assert_eq!(opened.data(len).unwrap(), b"exact");
+        assert!(opened.data(1 << 20).is_err());
+    }
+
+    #[test]
+    fn truncated_reference_is_rejected() {
+        assert!(decode_reference(b"short").is_err());
+    }
+
+    #[test]
+    fn names_fit_the_macos_limit() {
+        // The largest Linux PID has seven digits.
+        let longest = format!("{}{:08x}", response_name_prefix(4_194_304), u32::MAX);
+        assert!(longest.len() < 31, "{longest}");
+        assert!(request_name().len() < 31);
     }
 }

@@ -1,5 +1,5 @@
 use crate::broker::{Broker, QueueAdmission};
-use crate::task::{Task, TaskKind, TaskStatus};
+use crate::task::{Task, TaskError, TaskKind, TaskOutcome, TaskStatus};
 use pyo3::prelude::*;
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
@@ -24,6 +24,36 @@ impl Drop for WorkerContext {
     }
 }
 
+/// A worker's reference to its current task.
+///
+/// The caller may free a task before the worker lets go of it. The worker then
+/// drops the last reference, and needs the GIL to release the Python objects now
+/// instead of at the next Pyroxide call.
+struct TaskLease(Option<Arc<Task>>);
+
+impl TaskLease {
+    fn acquire(broker: &Broker, task_id: usize) -> Option<Self> {
+        let entry = broker.tasks.get(task_id)?;
+        Some(Self(Some(Arc::clone(&*entry))))
+    }
+}
+
+impl std::ops::Deref for TaskLease {
+    type Target = Arc<Task>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("a lease holds its task until drop")
+    }
+}
+
+impl Drop for TaskLease {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take().and_then(Arc::into_inner) {
+            Python::try_attach(|_| drop(task));
+        }
+    }
+}
+
 pub(crate) fn is_in_process_worker() -> bool {
     IN_PROCESS_WORKER.get()
 }
@@ -34,7 +64,7 @@ fn record_shutdown_cancellation(broker: &Broker, task_id: usize, task: &Arc<Task
     *task
         .result
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(Err("Task cancelled".to_string()));
+        .unwrap_or_else(|error| error.into_inner()) = Some(Err(TaskError::Cancelled));
     *task
         .completed_mutex
         .lock()
@@ -245,12 +275,12 @@ fn worker_loop(
         if task_id == crate::broker::STOP_TASK_ID {
             break;
         }
-        admission.release(1);
 
         // 1. Get task from Slab using a read lock
-        let task = broker.tasks.get(task_id).map(|e| Arc::clone(&*e));
+        let task = TaskLease::acquire(&broker, task_id);
 
         if let Some(task) = task {
+            crate::broker::release_queue_slot(&admission, &task);
             if !claim_pending_for_execution(
                 &broker,
                 task_id,
@@ -300,15 +330,7 @@ fn worker_loop(
 
                         match bound_cb.call1((bound_payload,)) {
                             Ok(val) => Ok(val.into_any().unbind()),
-                            Err(err) => {
-                                let tb_str = match err.traceback(py) {
-                                    Some(tb) => tb
-                                        .format()
-                                        .unwrap_or_else(|_| "No traceback available".to_string()),
-                                    None => "No traceback available".to_string(),
-                                };
-                                Err(format!("{err}\n\nOriginal Background Traceback:\n{tb_str}"))
-                            }
+                            Err(error) => Err(TaskError::from_task_exception(py, error)),
                         }
                     }),
                     TaskKind::Wasm {
@@ -369,7 +391,7 @@ fn worker_loop(
                                 let py_bytes = pyo3::types::PyBytes::new(py, &b);
                                 Ok(py_bytes.into_any().unbind())
                             }
-                            Err(err) => Err(err),
+                            Err(error) => Err(TaskError::Message(error)),
                         })
                     }
                     TaskKind::Dylib {
@@ -434,7 +456,7 @@ fn worker_loop(
                                 let py_bytes = pyo3::types::PyBytes::new(py, &b);
                                 Ok(py_bytes.into_any().unbind())
                             }
-                            Err(err) => Err(err),
+                            Err(error) => Err(TaskError::Message(error)),
                         })
                     }
                 }
@@ -442,7 +464,9 @@ fn worker_loop(
 
             let resolved_result = match exec_result {
                 Ok(res) => res,
-                Err(_) => Err("Rust worker panicked during task execution".to_string()),
+                Err(_) => Err(TaskError::Message(
+                    "Rust worker panicked during task execution".to_string(),
+                )),
             };
 
             let final_status = match &resolved_result {
@@ -512,12 +536,12 @@ fn isolated_worker_loop(
         if task_id == crate::broker::STOP_TASK_ID {
             break;
         }
-        admission.release(1);
 
-        let task = broker.tasks.get(task_id).map(|entry| Arc::clone(&*entry));
+        let task = TaskLease::acquire(&broker, task_id);
         let Some(task) = task else {
             continue;
         };
+        crate::broker::release_queue_slot(&admission, &task);
 
         if !claim_pending_for_execution(&broker, task_id, &task, &cancel_pending_on_shutdown, true)
         {
@@ -592,13 +616,117 @@ fn wait_readable(
     }
 }
 
+type WorkerResponse = (crate::ipc::protocol::ResponseHeader, Vec<u8>);
+
+/// Reads one response. Returns `None` after terminating a cancelled worker.
+#[cfg(unix)]
+fn read_response_or_cancel(
+    worker: &mut crate::process_pool::IpcWorker,
+    task: &Task,
+) -> Result<Option<WorkerResponse>, String> {
+    let _ = worker.stream()?.set_nonblocking(true);
+
+    let mut header = [0u8; crate::ipc::protocol::RESPONSE_HEADER_LEN];
+    if !read_exact_or_cancel(worker.stream()?, &mut header, task)? {
+        worker.terminate();
+        return Ok(None);
+    }
+    let header = crate::ipc::protocol::ResponseHeader::decode(header)?;
+    let mut data = vec![0u8; header.payload_len];
+    if !read_exact_or_cancel(worker.stream()?, &mut data, task)? {
+        worker.terminate();
+        return Ok(None);
+    }
+
+    let _ = worker.stream()?.set_nonblocking(false);
+    Ok(Some((header, data)))
+}
+
+/// Fills `buffer` and returns true, or returns false once the task is cancelled.
+#[cfg(unix)]
+fn read_exact_or_cancel(
+    stream: &mut interprocess::local_socket::LocalSocketStream,
+    buffer: &mut [u8],
+    task: &Task,
+) -> Result<bool, String> {
+    use std::io::{ErrorKind, Read};
+
+    let mut filled = 0;
+    while filled < buffer.len() {
+        if task.cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        match stream.read(&mut buffer[filled..]) {
+            Ok(0) => {
+                return Err("Worker process closed connection (crashed/EOF) on read".to_string());
+            }
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == ErrorKind::WouldBlock => match wait_readable(stream, 5) {
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(format!("IPC poll error: {error}")),
+            },
+            Err(error) => return Err(format!("IPC read error: {error}")),
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn read_response_or_cancel(
+    worker: &mut crate::process_pool::IpcWorker,
+    task: &Task,
+) -> Result<Option<WorkerResponse>, String> {
+    let (child, stream) = worker.child_and_stream()?;
+    read_blocking_or_cancel(child, stream, &task.cancelled)
+}
+
+/// Performs a blocking read while a second thread watches for cancellation.
+/// Killing the worker closes its end of the pipe, which ends the read.
+#[cfg(any(not(unix), test))]
+fn read_blocking_or_cancel(
+    child: &mut std::process::Child,
+    stream: &mut impl std::io::Read,
+    cancelled: &AtomicBool,
+) -> Result<Option<WorkerResponse>, String> {
+    const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while !finished.load(Ordering::Acquire) {
+                if cancelled.load(Ordering::Acquire) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return true;
+                }
+                std::thread::park_timeout(CANCEL_POLL);
+            }
+            false
+        });
+        let response = crate::ipc::frame::read_response(stream);
+        finished.store(true, Ordering::Release);
+        watcher.thread().unpark();
+        if watcher.join().unwrap_or(false) {
+            Ok(None)
+        } else {
+            response.map(Some)
+        }
+    })
+}
+
 use pyo3::types::PyBytes;
 
 fn execute_isolated_task(task_id: usize, task: &Arc<Task>) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         execute_isolated_task_inner(task)
     }))
-    .unwrap_or_else(|_| Err("Rust isolated coordinator panicked".to_string()));
+    .unwrap_or_else(|_| {
+        Err(TaskError::Message(
+            "Rust isolated coordinator panicked".to_string(),
+        ))
+    });
 
     let final_status = match &result {
         Ok(_) => TaskStatus::Completed as u8,
@@ -654,8 +782,8 @@ fn execute_isolated_task(task_id: usize, task: &Arc<Task>) {
     }
 }
 
-fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
-    use std::io::{Read, Write};
+fn execute_isolated_task_inner(task: &Arc<Task>) -> TaskOutcome {
+    use std::io::Write;
 
     match &task.kind {
         TaskKind::Wasm {
@@ -663,7 +791,7 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
             ..
         } => {
             if !crate::registry::has_wasm_registration(wasm_module) {
-                return Err(format!("WASM module '{wasm_module}' not found in registry"));
+                return Err(format!("WASM module '{wasm_module}' not found in registry").into());
             }
         }
         TaskKind::Dylib {
@@ -671,7 +799,7 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
             ..
         } => {
             if !crate::registry::has_dylib_registration(plugin_name) {
-                return Err(format!("Dylib '{plugin_name}' not found in registry"));
+                return Err(format!("Dylib '{plugin_name}' not found in registry").into());
             }
         }
         TaskKind::PythonCall { .. } => {}
@@ -694,19 +822,12 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
     use crate::ipc::protocol::RequestMetadata;
 
     let (meta, payload_bytes) =
-        Python::attach(|py| -> Result<(RequestMetadata, Vec<u8>), String> {
+        Python::attach(|py| -> Result<(RequestMetadata, Vec<u8>), TaskError> {
             match &task.kind {
                 TaskKind::PythonCall { callable: cb } => {
-                    let pickle = PyModule::import(py, "pickle").map_err(|e| e.to_string())?;
-                    let tuple = pyo3::types::PyTuple::new(py, [cb.bind(py), task.payload.bind(py)])
-                        .map_err(|e| e.to_string())?;
-                    let pickled_tuple = pickle
-                        .call_method1("dumps", (tuple,))
-                        .map_err(|e| e.to_string())?;
-                    let bytes: Vec<u8> = pickled_tuple
-                        .extract()
-                        .map_err(|e: pyo3::PyErr| e.to_string())?;
-
+                    let bytes: Vec<u8> = PyModule::import(py, "pickle")?
+                        .call_method1("dumps", ((cb.bind(py), task.payload.bind(py)),))?
+                        .extract()?;
                     Ok((RequestMetadata::Python, bytes))
                 }
                 TaskKind::Wasm {
@@ -724,7 +845,7 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
                     } else if let Ok(b) = bound_payload.extract::<Vec<u8>>() {
                         b
                     } else {
-                        return Err("Unsupported payload type for WASM".to_string());
+                        return Err("Unsupported payload type for WASM".to_string().into());
                     };
                     Ok((
                         RequestMetadata::Wasm {
@@ -747,7 +868,9 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
                     } else if let Ok(b) = bound_payload.extract::<Vec<u8>>() {
                         b
                     } else {
-                        return Err("Unsupported payload type for dynamic library".to_string());
+                        return Err("Unsupported payload type for dynamic library"
+                            .to_string()
+                            .into());
                     };
                     Ok((
                         RequestMetadata::Dylib {
@@ -779,7 +902,7 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
             ) {
                 crate::registry::RegistrySync::Missing => {
                     pool.release_worker(worker);
-                    return Err(format!("WASM module '{wasm_module}' not found in registry"));
+                    return Err(format!("WASM module '{wasm_module}' not found in registry").into());
                 }
                 crate::registry::RegistrySync::Current => {}
                 crate::registry::RegistrySync::Changed(registration) => {
@@ -787,7 +910,7 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
                         module: wasm_module.clone(),
                     };
                     crate::process_pool::send_registration_task(
-                        &mut worker.stream,
+                        worker.stream()?,
                         &sync_meta,
                         &registration.value,
                     )
@@ -808,7 +931,7 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
             ) {
                 crate::registry::RegistrySync::Missing => {
                     pool.release_worker(worker);
-                    return Err(format!("Dylib '{plugin_name}' not found in registry"));
+                    return Err(format!("Dylib '{plugin_name}' not found in registry").into());
                 }
                 crate::registry::RegistrySync::Current => {}
                 crate::registry::RegistrySync::Changed(registration) => {
@@ -817,7 +940,7 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
                             plugin: plugin_name.clone(),
                         };
                         crate::process_pool::send_registration_task(
-                            &mut worker.stream,
+                            worker.stream()?,
                             &unreg_meta,
                             &[],
                         )
@@ -829,7 +952,7 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
                         library_path: registration.value.library_path,
                         free_fn_name: registration.value.free_fn_name,
                     };
-                    crate::process_pool::send_registration_task(&mut worker.stream, &reg_meta, &[])
+                    crate::process_pool::send_registration_task(worker.stream()?, &reg_meta, &[])
                         .map_err(|e| format!("Failed to sync dylib {plugin_name}: {e}"))?;
                     worker
                         .registered_dylibs
@@ -852,119 +975,41 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
     let mut _created_shm: Option<ShmemGuard> = None;
 
     if use_shm {
-        let shm_name = format!(
-            "pyroxide_shm_{}_{}",
-            std::process::id(),
-            rand::random::<u32>()
-        );
+        let shm_name = crate::ipc::shmem::request_name();
         match ShmemGuard::create(payload_bytes.len(), &shm_name) {
             Ok(shmem) if shmem.copy_from_slice(&payload_bytes).is_ok() => {
                 flags = crate::ipc::protocol::FrameFlags::shared_memory();
-                actual_payload = shm_name.into_bytes();
+                actual_payload =
+                    crate::ipc::shmem::encode_reference(payload_bytes.len(), &shm_name);
                 _created_shm = Some(shmem);
             }
             Ok(_) | Err(_) => {}
         }
     }
 
-    crate::ipc::frame::write_request(&mut worker.stream, &meta, flags, &actual_payload)
+    // The task may have been cancelled while a worker was starting.
+    if task.cancelled.load(Ordering::Acquire) {
+        pool.release_worker(worker);
+        return Err(TaskError::Cancelled);
+    }
+
+    crate::ipc::frame::write_request(worker.stream()?, &meta, flags, &actual_payload)
         .map_err(|error| format!("IPC write error: {error}"))?;
 
-    // 4. Read response frame with cancellation checking
-    #[cfg(unix)]
-    let (response_header, data_bytes) = {
-        let _ = worker.stream.set_nonblocking(true);
-        let mut resp_header = [0u8; 10];
-        let mut header_read = 0;
-
-        while header_read < 10 {
-            if task.cancelled.load(Ordering::Acquire) {
-                let pid = worker.child.id();
-                let _ = worker.child.kill();
-                let _ = worker.child.wait();
-                crate::process_pool::cleanup_worker_shm(pid);
-                return Err("Task cancelled".to_string());
-            }
-
-            match worker.stream.read(&mut resp_header[header_read..]) {
-                Ok(0) => {
-                    return Err(
-                        "Worker process closed connection (crashed/EOF) on read".to_string()
-                    );
-                }
-                Ok(n) => {
-                    header_read += n;
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    match wait_readable(&worker.stream, 5) {
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(format!("IPC poll error: {e}")),
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("IPC read error: {e}"));
-                }
-            }
-        }
-
-        let response_header = crate::ipc::protocol::ResponseHeader::decode(resp_header)?;
-        let data_len = response_header.payload_len;
-        let mut data_bytes = vec![0u8; data_len];
-        let mut data_read = 0;
-
-        while data_read < data_len {
-            if task.cancelled.load(Ordering::Acquire) {
-                let pid = worker.child.id();
-                let _ = worker.child.kill();
-                let _ = worker.child.wait();
-                crate::process_pool::cleanup_worker_shm(pid);
-                return Err("Task cancelled".to_string());
-            }
-
-            match worker.stream.read(&mut data_bytes[data_read..]) {
-                Ok(0) => {
-                    return Err(
-                        "Worker process closed connection (crashed/EOF) on read".to_string()
-                    );
-                }
-                Ok(n) => {
-                    data_read += n;
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    match wait_readable(&worker.stream, 5) {
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(format!("IPC poll error: {e}")),
-                    }
-                }
-                Err(e) => {
-                    return Err(format!("IPC read error: {e}"));
-                }
-            }
-        }
-        let _ = worker.stream.set_nonblocking(false);
-        (response_header, data_bytes)
+    // 4. Read the response, terminating the worker if the task is cancelled
+    let Some((response_header, data_bytes)) = read_response_or_cancel(&mut worker, task)? else {
+        return Err(TaskError::Cancelled);
     };
-
-    #[cfg(not(unix))]
-    let (response_header, data_bytes) = crate::ipc::frame::read_response(&mut worker.stream)?;
 
     let success = response_header.success;
     let response_flags = response_header.flags;
 
-    fn unpack_worker_response(
-        py: Python<'_>,
-        data: &[u8],
-        task: &Arc<Task>,
-    ) -> Result<Py<PyAny>, String> {
+    fn unpack_worker_response(py: Python<'_>, data: &[u8], task: &Arc<Task>) -> TaskOutcome {
         match &task.kind {
             TaskKind::PythonCall { .. } => {
-                let pickle = PyModule::import(py, "pickle").map_err(|e| e.to_string())?;
-                let val = pickle
-                    .call_method1("loads", (PyBytes::new(py, data),))
-                    .map_err(|e| e.to_string())?;
-                Ok(val.unbind())
+                let value = PyModule::import(py, "pickle")?
+                    .call_method1("loads", (PyBytes::new(py, data),))?;
+                Ok(value.unbind())
             }
             _ => {
                 let is_str = task.payload.bind(py).extract::<String>().is_ok();
@@ -982,35 +1027,29 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
     }
 
     let final_res = if success && response_flags.uses_shared_memory() {
-        let shm_name =
-            String::from_utf8(data_bytes).map_err(|e| format!("Invalid SHM name string: {e}"))?;
-        match ShmemGuard::open(&shm_name) {
-            Ok(shmem) => {
-                let size = crate::config::checked_ipc_len(
-                    shmem.len() as u64,
-                    crate::config::get_max_ipc_frame_bytes(),
-                    "shared-memory response",
-                )?;
-                let slice = &shmem.as_slice()[..size];
-
-                let py_res = Python::attach(|py| unpack_worker_response(py, slice, task));
-
-                let _ = worker.stream.write_all(&[1u8]);
-                let _ = worker.stream.flush();
-                py_res
-            }
-            Err(e) => {
-                let _ = worker.stream.write_all(&[0u8]);
-                let _ = worker.stream.flush();
-                Err(format!("Failed to open response SHM {shm_name}: {e}"))
-            }
-        }
+        let (len, shm_name) = crate::ipc::shmem::decode_reference(&data_bytes)?;
+        let unpacked = ShmemGuard::open(shm_name).map(|shmem| {
+            let data = shmem.data(len)?;
+            Python::attach(|py| unpack_worker_response(py, data, task))
+        });
+        let stream = worker.stream()?;
+        let _ = stream.write_all(&[u8::from(unpacked.is_ok())]);
+        let _ = stream.flush();
+        unpacked.unwrap_or_else(|error| {
+            Err(format!("Failed to open response SHM {shm_name}: {error}").into())
+        })
     } else if success {
         Python::attach(|py| unpack_worker_response(py, &data_bytes, task))
+    } else if response_flags.is_pickled_exception() {
+        Python::attach(|py| {
+            let exception = PyModule::import(py, "pyroxide._isolated_runtime")?
+                .call_method1("load_exception", (PyBytes::new(py, &data_bytes),))?;
+            Err(TaskError::Python(PyErr::from_value(exception)))
+        })
     } else {
-        let err_msg =
-            String::from_utf8(data_bytes).unwrap_or_else(|_| "Unknown worker error".to_string());
-        Err(err_msg)
+        Err(String::from_utf8(data_bytes)
+            .unwrap_or_else(|_| "Unknown worker error".to_string())
+            .into())
     };
 
     worker.tasks_run += 1;
@@ -1022,12 +1061,38 @@ fn execute_isolated_task_inner(task: &Arc<Task>) -> Result<Py<PyAny>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        StartClaimHook, StartClaimResult, install_start_claim_hook, transition_pending_to_running,
+        StartClaimHook, StartClaimResult, install_start_claim_hook, read_blocking_or_cancel,
+        transition_pending_to_running,
     };
     use crate::task::TaskStatus;
     use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
     use std::sync::{Arc, Barrier, mpsc};
     use std::time::Duration;
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_blocking_read_terminates_the_worker() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+
+        let response = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancelled.store(true, Ordering::Release);
+            });
+            read_blocking_or_cancel(&mut child, &mut stdout, &cancelled)
+        });
+
+        assert!(matches!(response, Ok(None)));
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn shutdown_wins_the_claim_gap_in_both_execution_modes() {

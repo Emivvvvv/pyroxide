@@ -102,8 +102,9 @@ handle = square(12)
 print(handle.result())  # 144
 ```
 
-Inside an event loop, use `await handle.result_async()` instead of blocking the
-loop. See [Concurrency and asyncio](https://emivvvvv.github.io/pyroxide/concurrency_async.html).
+Tasks take their normal arguments, and `result()` raises the same exception that
+the function raised. Inside an event loop, use `await square(12)` instead of
+blocking the loop. See [Concurrency and asyncio](https://emivvvvv.github.io/pyroxide/concurrency_async.html).
 
 ### Isolated Python
 
@@ -158,8 +159,8 @@ handles = codec.compress.batch([b"first", b"second"])
 
 A module can export many functions. Bind each export with its own `@wasm_task`
 decorator, or use one `load_wasm()` proxy and call exports as methods such as
-`codec.compress()` and `codec.decompress()`. Proxy methods also support
-`.batch(...)`.
+`codec.compress()` and `codec.decompress()`. Decorators and proxy methods both
+support `.batch(...)`.
 
 ### Native shared library
 
