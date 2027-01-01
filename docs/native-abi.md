@@ -85,9 +85,7 @@ signature.
 
 `compile_c`, `compile_rust`, and `compile_zig` are development conveniences.
 They use a process-local lock plus a cross-process cache lock, write into a
-temporary directory, and atomically publish the completed library under a name that
-includes a hash of its build inputs. The cache lock is an operating-system file
-lock, so a crashed holder cannot leave it held.
+temporary directory, and atomically publish the completed library.
 
 Set `PYROXIDE_DISABLE_COMPILATION=1` in production when runtime compilation is
 not allowed. Prebuild and review native libraries before deployment.

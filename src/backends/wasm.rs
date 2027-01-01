@@ -5,64 +5,8 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wasmtime::{Engine, Module};
 
-/// Conservative host cost of one table element (function or extern reference).
-const TABLE_ELEMENT_BYTES: usize = 16;
-
-/// Enforces one byte budget across every linear memory of a guest instance,
-/// and the same budget across all of its tables.
-pub(crate) struct GuestLimits {
-    limit_bytes: usize,
-    memory_bytes: usize,
-    table_bytes: usize,
-}
-
-impl GuestLimits {
-    fn new(limit_bytes: usize) -> Self {
-        Self {
-            limit_bytes,
-            memory_bytes: 0,
-            table_bytes: 0,
-        }
-    }
-
-    fn reserve(total: &mut usize, current: usize, desired: usize, limit: usize) -> bool {
-        let next = total.saturating_sub(current).saturating_add(desired);
-        if next > limit {
-            return false;
-        }
-        *total = next;
-        true
-    }
-}
-
-impl wasmtime::ResourceLimiter for GuestLimits {
-    fn memory_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        _maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        Ok(Self::reserve(
-            &mut self.memory_bytes,
-            current,
-            desired,
-            self.limit_bytes,
-        ))
-    }
-
-    fn table_growing(
-        &mut self,
-        current: usize,
-        desired: usize,
-        _maximum: Option<usize>,
-    ) -> wasmtime::Result<bool> {
-        Ok(Self::reserve(
-            &mut self.table_bytes,
-            current.saturating_mul(TABLE_ELEMENT_BYTES),
-            desired.saturating_mul(TABLE_ELEMENT_BYTES),
-            self.limit_bytes,
-        ))
-    }
+pub(crate) struct WasmState {
+    pub(crate) limits: wasmtime::StoreLimits,
 }
 
 static WASM_ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -126,8 +70,13 @@ pub(crate) fn execute_wasm_guest(
         .ok_or_else(|| format!("WASM module '{module_name}' not registered"))?;
 
     let engine = get_wasm_engine();
-    let mut store = wasmtime::Store::new(engine, GuestLimits::new(limit_bytes));
-    store.limiter(|limits| limits);
+    let state = WasmState {
+        limits: wasmtime::StoreLimitsBuilder::new()
+            .memory_size(limit_bytes)
+            .build(),
+    };
+    let mut store = wasmtime::Store::new(engine, state);
+    store.limiter(|s| &mut s.limits);
 
     let tick_ms = get_wasm_tick_ms();
     let ticks = timeout_ms.div_ceil(tick_ms).max(1);

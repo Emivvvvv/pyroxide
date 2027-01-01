@@ -22,7 +22,7 @@ from ._pyroxide import register_wasm_wat
 
 @contextmanager
 def _wasm_compilation_guard():
-    lock = CrossProcessLock(os.path.join(_cache_dir(), "wasm-compile.flock"))
+    lock = CrossProcessLock(os.path.join(_cache_dir(), "wasm-compile.lock"))
     _acquire_compilation_locks(lock)
     try:
         yield
@@ -41,7 +41,7 @@ def compile_wat_wasm(module_name: str, wat_code: str) -> str:
 
 def compile_c_wasm(module_name: str, source_code: str) -> str:
     """
-    Compiles C source code on-the-fly into WebAssembly bytecode and registers it for sandboxed execution.
+    Compiles C source code on-the-fly into WebAssembly bytecode (WASM/WASI) and registers it for sandboxed execution.
     """
     stripped = source_code.strip()
     if stripped.startswith("(module"):
@@ -111,7 +111,7 @@ def compile_c_wasm(module_name: str, source_code: str) -> str:
 
 def compile_rust_wasm(module_name: str, source_code: str) -> str:
     """
-    Compiles Rust source code on-the-fly into WebAssembly bytecode and registers it for sandboxed execution.
+    Compiles Rust source code on-the-fly into WebAssembly bytecode (WASM/WASI) and registers it for sandboxed execution.
     """
     stripped = source_code.strip()
     if stripped.startswith("(module"):
@@ -148,8 +148,7 @@ def compile_rust_wasm(module_name: str, source_code: str) -> str:
             with open(lib_rs_path, "w") as f:
                 f.write(source_code)
 
-            # Pyroxide gives guests no host imports, so a WASI build would not load.
-            target = "wasm32-unknown-unknown"
+            target = "wasm32-wasip1"
             res = subprocess.run(
                 ["cargo", "build", "--target", target, "--release"],
                 cwd=temp_dir,
@@ -160,11 +159,27 @@ def compile_rust_wasm(module_name: str, source_code: str) -> str:
             out_wasm = os.path.join(
                 temp_dir, "target", target, "release", f"{module_name}.wasm"
             )
+
             if res.returncode != 0 or not os.path.exists(out_wasm):
-                raise RuntimeError(
-                    f"Rust to WASM compilation failed:\n{res.stderr}\n"
-                    f"If the target is missing, run: rustup target add {target}"
+                fallback_target = "wasm32-unknown-unknown"
+                res_fb = subprocess.run(
+                    ["cargo", "build", "--target", fallback_target, "--release"],
+                    cwd=temp_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=_compiler_timeout_seconds(),
                 )
+                out_wasm = os.path.join(
+                    temp_dir,
+                    "target",
+                    fallback_target,
+                    "release",
+                    f"{module_name}.wasm",
+                )
+                if res_fb.returncode != 0 or not os.path.exists(out_wasm):
+                    raise RuntimeError(
+                        f"Rust to WASM compilation failed:\n{res.stderr}\n{res_fb.stderr}"
+                    )
 
             with open(out_wasm, "rb") as f:
                 wasm_bytes = f.read()
@@ -177,7 +192,7 @@ def compile_rust_wasm(module_name: str, source_code: str) -> str:
 
 def compile_zig_wasm(module_name: str, source_code: str) -> str:
     """
-    Compiles Zig source code on-the-fly into WebAssembly bytecode and registers it for sandboxed execution.
+    Compiles Zig source code on-the-fly into WebAssembly bytecode (WASM/WASI) and registers it for sandboxed execution.
     """
     stripped = source_code.strip()
     if stripped.startswith("(module"):
@@ -195,14 +210,11 @@ def compile_zig_wasm(module_name: str, source_code: str) -> str:
             with open(src_path, "w") as f:
                 f.write(source_code)
 
-            # Freestanding, because Pyroxide gives guests no WASI imports.
             cmd = [
                 "zig",
                 "build-exe",
                 "-target",
-                "wasm32-freestanding",
-                "-fno-entry",
-                "-rdynamic",
+                "wasm32-wasi",
                 "-O",
                 "ReleaseFast",
                 f"-femit-bin={out_path}",

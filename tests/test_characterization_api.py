@@ -40,7 +40,6 @@ def test_public_all_exports():
         "TaskGroup",
         "shutdown",
         "ForkSafetyError",
-        "TaskCancelledError",
         "generate_stubs",
         "set_wasm_limits",
         "set_queue_timeout",

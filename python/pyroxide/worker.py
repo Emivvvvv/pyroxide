@@ -1,7 +1,7 @@
 import argparse
 import sys
 
-from pyroxide import _isolated_runtime, _pyroxide
+from pyroxide import _pyroxide
 
 
 def main():
@@ -11,7 +11,6 @@ def main():
     )
     args = parser.parse_args()
 
-    _isolated_runtime.in_worker = True
     try:
         # Start the Rust-native IPC loop.
         _pyroxide.start_worker_loop(args.socket)

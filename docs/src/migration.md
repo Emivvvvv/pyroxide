@@ -10,25 +10,6 @@ production service.
 - Wheels use the CPython 3.10 stable ABI where supported; free-threaded CPython
   uses dedicated wheels.
 
-## Changes since 1.0.0rc1
-
-- **Exceptions:** `result()` raises the exception that the task raised, not a
-  `RuntimeError` with its text. Replace `except RuntimeError` with the types your
-  tasks raise. The text "Original Background Traceback" is gone; see
-  [Exceptions and tracebacks](tracebacks.md).
-- **Cancellation:** cancelled tasks raise `TaskCancelledError`. It derives from
-  `RuntimeError`, so existing handlers still work.
-- **Arguments:** tasks accept normal positional and keyword arguments. A single
-  argument works as before, including a tuple.
-- **Awaiting:** `await handle` works. `result_async()` remains for timeouts.
-- **Nested tasks:** a `@task` called inside an isolated worker returns a handle, not
-  the plain value. Add `.result()` to such calls.
-- **`load_dylib()`** raises `ValueError` for a library that cannot be loaded, instead
-  of returning a proxy that fails on its first call.
-- **WASM limits** now cover all memories of a guest together, and its tables. Raise
-  the limit if a guest with several memories stops loading.
-- **Compiled libraries** have new names in the cache. You can delete the old files.
-
 ## Behavior changes
 
 ### Cancellation

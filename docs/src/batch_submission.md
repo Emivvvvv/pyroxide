@@ -1,9 +1,8 @@
 # Batch submission and groups
 
 Use `.batch(payloads)` to submit related inputs with one all-or-nothing
-admission decision. Functions created by `@task`, `@wasm_task`, and `@dylib_task`
-expose the helper directly, and so do proxy methods. Each payload becomes one call
-with a single argument.
+admission decision. Functions created by `@task` and `@dylib_task` expose the
+helper directly.
 
 ```python
 from pyroxide import task
@@ -24,7 +23,7 @@ empty list.
 Batching is an API and admission convenience. It does not promise one internal
 lock acquisition or a fixed speedup; measure it for your workload.
 
-A proxy method works the same way:
+WASM batching is available on proxy methods:
 
 ```python
 from pyroxide import load_wasm
@@ -33,11 +32,7 @@ codec = load_wasm("codec")
 handles = codec.run.batch([b"one", b"two"])
 ```
 
-For Python tasks with several arguments, call the task once per item:
-
-```python
-handles = [resize(image, width=200) for image in images]
-```
+The `@wasm_task` decorator submits one payload at a time.
 
 ## Task groups
 
@@ -61,11 +56,7 @@ for handle in tasks.handles:
 - `result()` returns results in order.
 - `cancel()` returns `True` only if every handle accepted cancellation.
 
-The async context manager waits for all handles. If a task or the body fails, it
-cancels the other tasks and raises the original exceptions in an `ExceptionGroup`.
-If the surrounding asyncio task is cancelled, the group cancels its tasks and lets
-the cancellation continue; it does not wait for in-process work that is already
-running. On Python
+The async context manager waits for all handles and groups failures. On Python
 3.10, Pyroxide exposes a compatible fallback exception container with an
 `exceptions` attribute; Python 3.11+ uses built-in `ExceptionGroup`.
 

@@ -47,12 +47,11 @@ The fixed header is 10 bytes. Success must be exactly zero or one.
 
 ## Flags
 
-Two bits are defined:
+Only bit zero is defined:
 
 | Bit | Meaning |
 | ---: | --- |
-| 0 | Payload bytes contain a shared-memory reference |
-| 1 | Failed response whose payload is a serialized Python exception |
+| 0 | Payload bytes contain a shared-memory name |
 
 All other bits are rejected. Inline frames use zero. This validation prevents
 two processes from interpreting the same bytes differently.
@@ -79,9 +78,7 @@ Payloads at or above `PYROXIDE_SHM_THRESHOLD`, default 1 MiB, may use shared
 memory.
 
 1. The sender creates a uniquely named mapping and copies the payload.
-2. The request or response carries the exact data length as a `u64`, then the
-   mapping name. The length is needed because macOS and Windows round a mapping up
-   to whole pages. Names stay below the 31-character macOS limit.
+2. The request or response carries the mapping name.
 3. The receiver opens the mapping and unlinks its name immediately on Unix.
 4. The mapping stays valid through its open handles.
 5. `ShmemGuard` closes the mapping and attempts final unlink during drop.
@@ -93,9 +90,8 @@ parent acknowledges that it opened and consumed the mapping.
 
 - `ipc::protocol` owns typed headers, flags, and metadata codecs.
 - `ipc::frame` owns exact blocking request and response reads and writes.
-- `worker.rs` owns cancellation-aware response reads. Unix uses nonblocking reads.
-  Other platforms block in the read while a second thread watches for cancellation
-  and terminates the worker, which ends the read.
+- `worker.rs` retains cancellation-aware nonblocking response reads, then
+  decodes the completed header with `ResponseHeader`.
 - `ipc::shmem` owns mapping creation, opening, copying, reading, and cleanup.
 
 Protocol tests pin exact bytes, clean EOF, hostile flags, truncated values,

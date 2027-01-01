@@ -71,8 +71,7 @@ arbitrary typed calls.
 
 | Setting | Default |
 | --- | --- |
-| Memory per invocation, all linear memories together | 100 MiB |
-| Tables per invocation, at 16 bytes per element | the same limit |
+| Memory per invocation | 100 MiB |
 | Execution deadline | 1000 ms |
 | Epoch tick | 10 ms |
 
@@ -138,9 +137,7 @@ the better production workflow.
 
 `compile_wat_wasm`, `compile_c_wasm`, `compile_rust_wasm`, and
 `compile_zig_wasm` are development conveniences. The C, Rust, and Zig helpers
-invoke local toolchains before Wasmtime runs the compiled guest. Rust and Zig build
-for targets without WASI, because Pyroxide provides no host imports. Rust needs
-`rustup target add wasm32-unknown-unknown`.
+invoke local toolchains before Wasmtime runs the compiled guest.
 
 Source compilation itself is not sandboxed: compilers, plugins, and build
 scripts run with host permissions. Prefer reviewed `.wasm` artifacts in

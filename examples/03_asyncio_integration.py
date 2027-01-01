@@ -12,12 +12,12 @@ def calculate_square(x: int) -> int:
 async def main():
     print("--- 3. Asyncio Integration (async/await) Example ---")
 
-    # Await a handle inside asyncio event loops (FastAPI, Tornado, etc.)
-    print(f"Async awaited result: {await calculate_square(15)}")
+    # Submit task
+    handle = calculate_square(15)
 
-    # Use result_async() to set a deadline
-    res = await calculate_square(16).result_async(timeout_sec=2.0)
-    print(f"Async result with a deadline: {res}")
+    # Await the result non-blockingly inside asyncio event loops (FastAPI, Tornado, etc.)
+    res = await handle.result_async(timeout_sec=2.0)
+    print(f"Async awaited result: {res}")
 
 
 if __name__ == "__main__":

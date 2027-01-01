@@ -40,7 +40,7 @@ def test_engine_stats_tracking():
 
     # 2. Run failing task
     handle2 = failing_task(1)
-    with pytest.raises(ValueError):
+    with pytest.raises(RuntimeError):
         handle2.result()
 
     stats_after_fail = pyroxide.stats()

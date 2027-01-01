@@ -52,10 +52,13 @@ def test_python_exception_propagation():
     """
     handle = fail_task("broken_data")
 
-    # Assert result() raises the original exception with the worker's frames
-    with pytest.raises(ValueError, match="Intentionally failing") as exc_info:
+    # Assert result() raises RuntimeError containing the traceback/message
+    with pytest.raises(RuntimeError) as exc_info:
         handle.result()
-    assert "fail_task" in [entry.name for entry in exc_info.traceback]
+    err_str = str(exc_info.value)
+    assert "Intentionally failing" in err_str
+    assert "Original Background Traceback:" in err_str
+    assert "test_panic_safety.py" in err_str
 
     # Assert final status is Failed
     assert handle.status == "Failed"

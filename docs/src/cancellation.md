@@ -6,7 +6,7 @@ and execution boundary.
 
 | Task state and mode | `cancel()` | Outcome |
 | --- | --- | --- |
-| Pending, any mode | `True` | Work is skipped and its queue slot is freed; status becomes `Cancelled` |
+| Pending, any mode | `True` | Work is skipped; status becomes `Cancelled` |
 | Running, isolated | `True` after termination | Worker process is terminated; status becomes `Cancelled` |
 | Running, in-process Python | `False` | Callable continues and its real result is preserved |
 | Running, in-process WASM or native | `False` | Guest or native call continues |
@@ -20,8 +20,7 @@ else:
     print("The task may already be running or finished")
 ```
 
-Calling `result()` on a cancelled task raises `TaskCancelledError`, a subclass of
-`RuntimeError`.
+Calling `result()` on a cancelled task raises `RuntimeError("Task cancelled")`.
 
 Python threads, foreign native calls, and a running WASM invocation cannot be
 interrupted safely at an arbitrary instruction. Use cooperative cancellation

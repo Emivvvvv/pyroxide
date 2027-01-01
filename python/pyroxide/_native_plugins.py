@@ -1,6 +1,5 @@
 """Native task registration and loading implementation."""
 
-import functools
 from typing import Any, Callable, Optional
 
 from ._ffi_proxy import DylibProxy
@@ -29,7 +28,6 @@ def dylib_task(
     """
 
     def decorator(func: Callable[[Any], Any]) -> Callable[[Any], TaskHandle]:
-        @functools.wraps(func)
         def wrapper(payload: Any) -> TaskHandle:
             from .config import _get_scoped_queue_timeout_ms
 
@@ -76,16 +74,25 @@ def load_dylib(
     """
     Loads a registered dynamic shared library (dylib) and returns an object-oriented proxy
     allowing direct invocation of any C-ABI exported symbol on the background worker pool.
-
-    ``lib_name`` is a registered name or a path to a shared library. A library that
-    cannot be loaded raises ``ValueError``.
     """
-    from pyroxide._pyroxide import get_dylib_path
+    # 0. Auto-register if not already registered
+    try:
+        from pyroxide._pyroxide import get_dylib_exports, get_dylib_path
 
-    # 0. Treat an unregistered name as a library path, and report load errors here
-    registered_path = get_dylib_path(lib_name)
-    if registered_path is None or free_fn_name is not None:
-        register_dylib(lib_name, registered_path or lib_name, free_fn_name=free_fn_name)
+        get_dylib_exports(lib_name)
+        if free_fn_name is not None:
+            try:
+                reg_path = get_dylib_path(lib_name)
+                if reg_path:
+                    clean_path = reg_path.split(";")[0]
+                    register_dylib(lib_name, clean_path, free_fn_name=free_fn_name)
+            except Exception:
+                pass
+    except ValueError:
+        try:
+            register_dylib(lib_name, lib_name, free_fn_name=free_fn_name)
+        except Exception:
+            pass
 
     # 1. Auto-discover signatures if none are provided
     if signatures is None:

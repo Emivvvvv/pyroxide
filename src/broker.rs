@@ -8,7 +8,7 @@ use crate::worker::{spawn_isolated_workers, spawn_workers};
 use pyo3::prelude::*;
 use sharded_slab::Slab;
 
-use crate::task::{Task, TaskError, TaskStatus};
+use crate::task::{Task, TaskStatus};
 
 pub(crate) const STOP_TASK_ID: usize = usize::MAX;
 
@@ -242,10 +242,9 @@ static RUNTIME_PID: OnceLock<u32> = OnceLock::new();
 pub(crate) fn get_engine() -> &'static Engine {
     ENGINE.get_or_init(|| {
         let queue_capacity = get_queue_capacity();
-        // `QueueAdmission` bounds queued work. The channels are unbounded because
-        // a cancelled task gives its slot back before a worker drops its ID.
-        let (sender, receiver) = crossbeam_channel::unbounded::<usize>();
-        let (isolated_sender, isolated_receiver) = crossbeam_channel::unbounded::<usize>();
+        let (sender, receiver) = crossbeam_channel::bounded::<usize>(queue_capacity);
+        let (isolated_sender, isolated_receiver) =
+            crossbeam_channel::bounded::<usize>(queue_capacity);
         let broker = Arc::new(Broker::new());
         let admission = Arc::new(QueueAdmission::new(queue_capacity));
         let cancel_pending_on_shutdown = Arc::new(AtomicBool::new(false));
@@ -296,8 +295,7 @@ fn shutdown_error() -> PyErr {
     pyo3::exceptions::PyRuntimeError::new_err("Pyroxide engine has been shut down")
 }
 
-/// Closes admission and starts stopping workers without waiting for them.
-pub(crate) fn begin_shutdown(wait: bool, cancel_pending: bool) -> PyResult<()> {
+pub(crate) fn shutdown_engine(wait: bool, cancel_pending: bool) -> PyResult<()> {
     check_engine_process()?;
     if wait && crate::worker::is_in_process_worker() {
         return Err(pyo3::exceptions::PyRuntimeError::new_err(
@@ -358,17 +356,16 @@ pub(crate) fn begin_shutdown(wait: bool, cancel_pending: bool) -> PyResult<()> {
         });
     }
 
+    if wait {
+        let (lock, changed) = &*engine.shutdown_complete;
+        let mut complete = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while !*complete {
+            complete = changed
+                .wait(complete)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
     Ok(())
-}
-
-/// Waits up to `timeout` and reports whether shutdown has finished.
-pub(crate) fn wait_for_shutdown(timeout: Duration) -> bool {
-    let (lock, changed) = &*get_engine().shutdown_complete;
-    let complete = lock.lock().unwrap_or_else(|error| error.into_inner());
-    let (complete, _) = changed
-        .wait_timeout_while(complete, timeout, |complete| !*complete)
-        .unwrap_or_else(|error| error.into_inner());
-    *complete
 }
 
 fn get_worker_count() -> usize {
@@ -469,16 +466,21 @@ fn enqueue_task(task: Arc<Task>, queue_timeout_ms: Option<u64>) -> PyResult<usiz
     } else {
         &engine.sender
     };
-    if sender.send(task_id).is_err() {
+    let send_res = sender.try_send(task_id).map_err(|err| match err {
+        crossbeam_channel::TrySendError::Full(_) => "Task queue is full".to_string(),
+        crossbeam_channel::TrySendError::Disconnected(_) => {
+            "Task queue channel is disconnected".to_string()
+        }
+    });
+
+    if let Err(err) = send_res {
         Python::attach(|_| {
             engine.broker.tasks.remove(task_id);
             engine.broker.task_count.fetch_sub(1, Ordering::Relaxed);
         });
         engine.admission.release(1);
         engine.broker.rejected_count.fetch_add(1, Ordering::Relaxed);
-        return Err(pyo3::exceptions::PyBufferError::new_err(
-            "Task queue channel is disconnected",
-        ));
+        return Err(pyo3::exceptions::PyBufferError::new_err(err));
     }
 
     engine
@@ -603,7 +605,13 @@ where
         } else {
             &engine.sender
         };
-        if sender.send(task_id).is_err() {
+        if let Err(err) = sender.try_send(task_id) {
+            let message = match err {
+                crossbeam_channel::TrySendError::Full(_) => "Task queue is full",
+                crossbeam_channel::TrySendError::Disconnected(_) => {
+                    "Task queue channel is disconnected"
+                }
+            };
             Python::attach(|_| {
                 for &inserted_id in &ids {
                     engine.broker.tasks.remove(inserted_id);
@@ -618,9 +626,7 @@ where
                 .broker
                 .rejected_count
                 .fetch_add(batch_len as u64, Ordering::Relaxed);
-            return Err(pyo3::exceptions::PyBufferError::new_err(
-                "Task queue channel is disconnected",
-            ));
+            return Err(pyo3::exceptions::PyBufferError::new_err(message));
         }
     }
 
@@ -764,12 +770,6 @@ pub(crate) fn submit_dylib_batch(
     })
 }
 
-pub(crate) fn release_queue_slot(admission: &QueueAdmission, task: &Task) {
-    if task.take_queue_slot() {
-        admission.release(1);
-    }
-}
-
 pub(crate) fn cancel_task(task_id: usize) -> bool {
     let engine = get_engine();
     let task = engine.broker.tasks.get(task_id).map(|e| Arc::clone(&*e));
@@ -802,9 +802,8 @@ pub(crate) fn cancel_task(task_id: usize) -> bool {
                     task.cancelled.store(true, Ordering::Release);
                     {
                         let mut res_guard = task.result.lock().unwrap_or_else(|e| e.into_inner());
-                        *res_guard = Some(Err(TaskError::Cancelled));
+                        *res_guard = Some(Err("Task cancelled".to_string()));
                     }
-                    release_queue_slot(&engine.admission, &task);
                     if !wait_for_isolated_cleanup {
                         {
                             let mut completed = task
@@ -835,50 +834,74 @@ pub(crate) fn get_task_status(task_id: usize) -> Option<String> {
     })
 }
 
-pub(crate) fn find_task(task_id: usize) -> Option<Arc<Task>> {
-    get_engine()
-        .broker
-        .tasks
-        .get(task_id)
-        .map(|entry| Arc::clone(&*entry))
+pub(crate) fn wait_task(task_id: usize, timeout_ms: Option<u64>) -> Option<String> {
+    let engine = get_engine();
+
+    let task = engine.broker.tasks.get(task_id).map(|e| Arc::clone(&*e));
+
+    if let Some(task) = task {
+        let mut completed = task
+            .completed_mutex
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        match timeout_ms {
+            None => {
+                while !*completed {
+                    completed = task
+                        .completed_cvar
+                        .wait(completed)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            Some(ms) => {
+                let timeout = Duration::from_millis(ms);
+                let start = Instant::now();
+                while !*completed {
+                    let elapsed = start.elapsed();
+                    if elapsed >= timeout {
+                        break;
+                    }
+                    let remaining = timeout - elapsed;
+                    let (new_completed, result) = task
+                        .completed_cvar
+                        .wait_timeout(completed, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    completed = new_completed;
+                    if result.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let status_val = task.status.load(Ordering::Acquire);
+        Some(TaskStatus::to_status_string(status_val))
+    } else {
+        None
+    }
 }
 
-/// Waits up to `timeout` and reports whether the task has finished, including
-/// worker termination for a cancelled isolated task.
-pub(crate) fn wait_for_completion(task: &Task, timeout: Duration) -> bool {
-    let completed = task
-        .completed_mutex
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let (completed, _) = task
-        .completed_cvar
-        .wait_timeout_while(completed, timeout, |completed| !*completed)
-        .unwrap_or_else(|error| error.into_inner());
-    *completed
-}
+pub(crate) fn get_task_result(py: Python<'_>, task_id: usize) -> Option<Result<Py<PyAny>, String>> {
+    let engine = get_engine();
 
-pub(crate) fn get_task_result(py: Python<'_>, task_id: usize) -> Option<PyResult<Py<PyAny>>> {
-    find_task(task_id).and_then(|task| {
-        let result = task.result.lock().unwrap_or_else(|e| e.into_inner());
-        result.as_ref().map(|outcome| match outcome {
-            Ok(value) => Ok(value.clone_ref(py)),
-            Err(error) => Err(error.to_pyerr(py)),
+    let task = engine.broker.tasks.get(task_id).map(|e| Arc::clone(&*e));
+
+    task.and_then(|t| {
+        let res = t.result.lock().unwrap_or_else(|e| e.into_inner());
+        res.as_ref().map(|r| match r {
+            Ok(val) => Ok(val.clone_ref(py)),
+            Err(err) => Err(err.clone()),
         })
     })
 }
 
 pub(crate) fn free_task(task_id: usize) {
     let engine = get_engine();
-    let task = find_task(task_id);
     Python::attach(|_| {
         if engine.broker.tasks.remove(task_id) {
             engine.broker.task_count.fetch_sub(1, Ordering::Relaxed);
-            // A worker cannot release the slot of a task it can no longer find.
-            if let Some(task) = &task {
-                release_queue_slot(&engine.admission, task);
-            }
         }
-        drop(task);
     });
 }
 

@@ -37,7 +37,7 @@ cleanup and writes only through the owned clone.
 ### Shared memory
 
 `ShmemGuard` owns each mapping. Slice construction uses the mapping pointer and
-exact mapping length. Copies require a destination at least as long as the source.
+exact mapping length. Copies require an equal source and destination length.
 The receiver unlinks the name after opening on Unix, while open handles keep
 the mapping alive.
 

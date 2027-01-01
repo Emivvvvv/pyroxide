@@ -3,59 +3,7 @@
 This project follows semantic versioning. Release-candidate behavior may still
 change before final 1.0 when required to correct a safety or compatibility issue.
 
-## [Unreleased]
-
-### Added
-
-- Tasks accept normal positional and keyword arguments.
-- `await handle` returns the result of a task.
-- `TaskCancelledError`, a subclass of `RuntimeError`.
-- `.batch()` on functions decorated with `@wasm_task`.
-- `compile_rust(dependencies=...)` accepts tables such as
-  `{"serde": {"version": "1", "features": ["derive"]}}`.
-
-### Changed
-
-- **Breaking:** `result()` raises the exception that the task raised instead of a
-  `RuntimeError` with its text. Isolated tasks attach the worker traceback as
-  `__cause__`.
-- **Breaking:** a `@task` called inside an isolated worker returns a finished handle
-  instead of the plain value.
-- **Breaking:** `load_dylib()` raises `ValueError` when a library cannot be loaded.
-- Isolated workers exit normally when they are recycled, idle, or shut down, so
-  `atexit` handlers run.
-- `compile_c()` builds with `-O2`.
-- Compiled libraries are cached under a name that includes a hash of their source.
-
-### Fixed
-
-- Large byte payloads for isolated WASM and native tasks gained trailing zero bytes
-  on macOS. Windows always fell back to the slower pipe for most large payloads.
-- Applications that compiled different libraries under one name could run each
-  other's code in isolated tasks.
-- `compile_rust(dependencies=...)` always failed with a duplicate Cargo table.
-- `compile_rust_wasm()` and `compile_zig_wasm()` could build guests that need WASI,
-  which Pyroxide does not provide.
-- One missing or broken native library stopped every new isolated worker.
-- Ctrl-C was ignored while waiting for a result or for shutdown.
-- Cancelling an asyncio task inside `async with group(...)` could raise `TypeError`
-  or leave the group's tasks running.
-- Python programs started by an isolated worker ran their tasks inline.
-- Output printed by isolated tasks was lost when a worker was recycled.
-- Cancelled pending tasks kept their queue slots.
-- Handles of typed native calls were freed only by the cycle collector.
-- `scoped()` kept earlier overrides when a later value was invalid.
-- A crash during compilation could block later compilations until the lock was
-  deleted by hand.
-- Cancelling a running isolated task on Windows did not stop its worker.
-- `@dylib_task` functions keep their name and docstring.
-
-### Security
-
-- The WASM memory limit covers all memories of a guest together, and its tables.
-- Wasmtime 36.0.25 or newer is required, which resolves 21 published advisories.
-
-## [1.0.0rc1] - 2026-07-30
+## [1.0.0rc1] - Unreleased
 
 ### Added
 
@@ -90,5 +38,4 @@ change before final 1.0 when required to correct a safety or compatibility issue
 - Restricted Unix IPC directories to the current user and improved worker cleanup.
 - Added an option to disable runtime source compilation in production.
 
-[Unreleased]: https://github.com/emivvvvv/pyroxide/compare/v1.0.0rc1...main
 [1.0.0rc1]: https://github.com/emivvvvv/pyroxide/compare/v0.10.0...v1.0.0rc1

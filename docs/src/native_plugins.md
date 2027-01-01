@@ -99,8 +99,7 @@ compressed = codec.compress(b"data").result()
 restored = codec.decompress(compressed).result()
 ```
 
-`load_dylib()` accepts a registered name or a library path, and raises `ValueError`
-if the library cannot be loaded. Each unresolved method uses the byte-buffer ABI. Use explicit primitive
+Each unresolved method uses the byte-buffer ABI. Use explicit primitive
 signatures when an export takes numbers:
 
 ```python
@@ -165,20 +164,8 @@ Never pass tenant- or user-controlled source. Ship reviewed precompiled
 artifacts when possible, and set `PYROXIDE_DISABLE_COMPILATION=1` when the
 application does not need compilation.
 
-`compile_rust()` also accepts Cargo dependencies, as versions or as tables:
-
-```python
-compile_rust("codec", trusted_rust_source, dependencies={
-    "itoa": "1",
-    "serde": {"version": "1", "features": ["derive"]},
-})
-```
-
 Missing toolchains raise `CompilerNotFoundError`. Compilation is serialized
-across threads and processes, and the operating system releases the lock if a
-process crashes. Cache publication is atomic. Each cached file name includes a hash
-of its source, so applications that share a cache cannot load each other's code
-by accident. Pyroxide does not delete old files from the cache.
+across threads and processes, and cache publication is atomic.
 
 ## Unregistering
 

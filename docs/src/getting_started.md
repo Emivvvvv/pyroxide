@@ -18,16 +18,8 @@ print(handle.status)    # Pending, Running, or Completed
 print(handle.result())  # 144
 ```
 
-Calling `square(12)` does not run the function inline; it submits the call and
-returns immediately. Tasks accept normal positional and keyword arguments:
-
-```python
-@task
-def resize(image: bytes, width: int, *, quality: int = 80) -> bytes:
-    ...
-
-handle = resize(image, width=200, quality=90)
-```
+The decorated callable accepts one payload argument. Calling `square(12)` does
+not run the function inline; it submits the payload and returns immediately.
 
 `result()` waits for completion. By default it also consumes the task record, so
 the handle should not be queried again.
@@ -43,9 +35,7 @@ result = handle.result()
 ```
 
 `wait()` returns `Completed` or `Failed`. It raises `TimeoutError` if the
-deadline expires and `TaskCancelledError` if the task was cancelled.
-
-Blocking waits respond to Ctrl-C. Interrupting a wait does not cancel the task.
+deadline expires and `RuntimeError` if the task was cancelled.
 
 Use `consume=False` when more than one part of your code must inspect a finished
 handle:
@@ -68,14 +58,14 @@ with square(12) as handle:
 
 ## Await inside an event loop
 
-Do not call blocking `result()` on an event-loop thread. Await the handle:
+Do not call blocking `result()` on an event-loop thread. Await the asynchronous
+form:
 
 ```python
-result = await square(12)
+result = await square(12).result_async(timeout_sec=2)
 ```
 
-Use `await handle.result_async(timeout_sec=2)` to set a deadline. The result and
-exception semantics match `result()`. A handle supports only one
+The result and exception semantics match `result()`. A handle supports only one
 active asynchronous waiter. See [Concurrency and asyncio](concurrency_async.md)
 for a complete example.
 

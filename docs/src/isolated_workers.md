@@ -31,19 +31,6 @@ Avoid:
 
 Create process-local resources inside the worker callable instead.
 
-Exceptions cross the boundary by pickling too. See
-[Exceptions and tracebacks](tracebacks.md) for what happens when one cannot.
-
-## Tasks that call other tasks
-
-A worker does not start an engine of its own for `@task` functions. Calling one
-inside an isolated task runs it immediately, in the same process, and returns a
-finished handle. The usual `.result()`, `.batch()`, and `await` therefore work,
-but nested calls do not run in parallel.
-
-Python programs that a worker starts, for example with `subprocess`, are not
-workers. They use Pyroxide normally.
-
 ## Pool behavior
 
 - Workers are created lazily when isolated work arrives.
@@ -54,11 +41,6 @@ workers. They use Pyroxide normally.
   reaping; it does not pre-create them.
 - A worker is recycled after `PYROXIDE_MAX_TASKS_PER_WORKER`; `0` disables
   task-count recycling.
-- Output is flushed after every Python task. A recycled, idle, or shut-down worker
-  gets up to one second to exit normally and run its `atexit` handlers. A cancelled
-  worker is killed at once.
-- WASM modules and native libraries are sent to a worker when a task first needs
-  them.
 
 Small frames travel over a private local socket or named pipe. Large serialized
 frames use shared memory when they meet `PYROXIDE_SHM_THRESHOLD`. This avoids

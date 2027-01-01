@@ -1,14 +1,8 @@
 """WebAssembly registration, task decoration, and proxy implementation."""
 
 import functools
-from typing import Any
 
 from ._pyroxide import register_wasm_module, submit_wasm_batch, submit_wasm_task
-from .config import (
-    _get_scoped_queue_timeout_ms,
-    _get_scoped_wasm_memory_limit_bytes,
-    _get_scoped_wasm_timeout_ms,
-)
 from .types import TaskHandle
 
 
@@ -28,52 +22,34 @@ def register_wasm_wat(module_name: str, wat_str: str):
     reg_wat(module_name, wat_str)
 
 
-def _submit_one(
-    module_name: str, func_name: str, payload: Any, isolated: bool
-) -> TaskHandle:
-    task_id = submit_wasm_task(
-        module_name,
-        func_name,
-        payload,
-        isolated=isolated,
-        wasm_memory_limit_bytes=_get_scoped_wasm_memory_limit_bytes(),
-        wasm_timeout_ms=_get_scoped_wasm_timeout_ms(),
-        queue_timeout_ms=_get_scoped_queue_timeout_ms(),
-    )
-    return TaskHandle(task_id)
-
-
-def _submit_many(
-    module_name: str, func_name: str, payloads: list, isolated: bool
-) -> list[TaskHandle]:
-    task_ids = submit_wasm_batch(
-        module_name,
-        func_name,
-        payloads,
-        isolated=isolated,
-        wasm_memory_limit_bytes=_get_scoped_wasm_memory_limit_bytes(),
-        wasm_timeout_ms=_get_scoped_wasm_timeout_ms(),
-        queue_timeout_ms=_get_scoped_queue_timeout_ms(),
-    )
-    return [TaskHandle(task_id) for task_id in task_ids]
-
-
 def wasm_task(module_name: str, func_name: str = "run", *, isolated: bool = False):
     """
     Decorator to submit string or byte payloads to be processed by a registered WASM module.
-
-    The decorated function also has ``.batch(payloads)``.
     """
 
     def decorator(func):
         @functools.wraps(func)
         def wrapper(payload) -> TaskHandle:
-            return _submit_one(module_name, func_name, payload, isolated)
+            from .config import (
+                _get_scoped_queue_timeout_ms,
+                _get_scoped_wasm_memory_limit_bytes,
+                _get_scoped_wasm_timeout_ms,
+            )
 
-        def batch(payloads: list) -> list[TaskHandle]:
-            return _submit_many(module_name, func_name, payloads, isolated)
+            wasm_mem = _get_scoped_wasm_memory_limit_bytes()
+            wasm_time = _get_scoped_wasm_timeout_ms()
+            queue_time = _get_scoped_queue_timeout_ms()
+            task_id = submit_wasm_task(
+                module_name,
+                func_name,
+                payload,
+                isolated=isolated,
+                wasm_memory_limit_bytes=wasm_mem,
+                wasm_timeout_ms=wasm_time,
+                queue_timeout_ms=queue_time,
+            )
+            return TaskHandle(task_id)
 
-        setattr(wrapper, "batch", batch)
         return wrapper
 
     return decorator
@@ -88,10 +64,46 @@ class WasmProxy:
 
     def __getattr__(self, func_name: str):
         def wasm_method(payload) -> TaskHandle:
-            return _submit_one(self._module_name, func_name, payload, self._isolated)
+            from .config import (
+                _get_scoped_queue_timeout_ms,
+                _get_scoped_wasm_memory_limit_bytes,
+                _get_scoped_wasm_timeout_ms,
+            )
+
+            wasm_mem = _get_scoped_wasm_memory_limit_bytes()
+            wasm_time = _get_scoped_wasm_timeout_ms()
+            queue_time = _get_scoped_queue_timeout_ms()
+            task_id = submit_wasm_task(
+                self._module_name,
+                func_name,
+                payload,
+                isolated=self._isolated,
+                wasm_memory_limit_bytes=wasm_mem,
+                wasm_timeout_ms=wasm_time,
+                queue_timeout_ms=queue_time,
+            )
+            return TaskHandle(task_id)
 
         def wasm_batch(payloads: list) -> list[TaskHandle]:
-            return _submit_many(self._module_name, func_name, payloads, self._isolated)
+            from .config import (
+                _get_scoped_queue_timeout_ms,
+                _get_scoped_wasm_memory_limit_bytes,
+                _get_scoped_wasm_timeout_ms,
+            )
+
+            wasm_mem = _get_scoped_wasm_memory_limit_bytes()
+            wasm_time = _get_scoped_wasm_timeout_ms()
+            queue_time = _get_scoped_queue_timeout_ms()
+            task_ids = submit_wasm_batch(
+                self._module_name,
+                func_name,
+                payloads,
+                isolated=self._isolated,
+                wasm_memory_limit_bytes=wasm_mem,
+                wasm_timeout_ms=wasm_time,
+                queue_timeout_ms=queue_time,
+            )
+            return [TaskHandle(task_id) for task_id in task_ids]
 
         setattr(wasm_method, "batch", wasm_batch)
         return wasm_method

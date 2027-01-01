@@ -8,8 +8,7 @@ use std::time::Duration;
 
 pub(crate) struct IpcWorker {
     pub(crate) child: Child,
-    /// `None` once the worker has been asked to exit.
-    stream: Option<LocalSocketStream>,
+    pub(crate) stream: LocalSocketStream,
     pub(crate) socket_path: String,
     socket_dir: Option<PathBuf>,
     pub(crate) tasks_run: usize,
@@ -18,55 +17,15 @@ pub(crate) struct IpcWorker {
     pub(crate) last_used: std::time::Instant,
 }
 
-/// How long an idle worker may take to exit after its connection closes.
-const RETIRE_TIMEOUT: Duration = Duration::from_secs(1);
-
-impl IpcWorker {
-    pub(crate) fn stream(&mut self) -> Result<&mut LocalSocketStream, String> {
-        self.stream
-            .as_mut()
-            .ok_or_else(|| "Worker connection is closed".to_string())
-    }
-
-    /// Borrows the process and its connection at the same time.
-    #[cfg(not(unix))]
-    pub(crate) fn child_and_stream(
-        &mut self,
-    ) -> Result<(&mut Child, &mut LocalSocketStream), String> {
-        let stream = self
-            .stream
-            .as_mut()
-            .ok_or_else(|| "Worker connection is closed".to_string())?;
-        Ok((&mut self.child, stream))
-    }
-
-    /// Kills the process immediately and waits until it is gone.
-    pub(crate) fn terminate(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        #[cfg(unix)]
-        cleanup_worker_shm(self.child.id());
-    }
-
-    /// Closes the connection, which tells an idle worker to exit normally.
-    fn request_exit(&mut self) {
-        self.stream = None;
-    }
-
-    /// Lets an idle worker flush its output and run exit handlers. `Drop`
-    /// kills it if it does not finish in time.
-    fn retire(mut self) {
-        self.request_exit();
-        let deadline = std::time::Instant::now() + RETIRE_TIMEOUT;
-        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-}
-
 impl Drop for IpcWorker {
     fn drop(&mut self) {
-        self.terminate();
+        #[cfg(unix)]
+        {
+            let pid = self.child.id();
+            cleanup_worker_shm(pid);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
         if cfg!(unix) && std::path::Path::new(&self.socket_path).exists() {
             let _ = std::fs::remove_file(&self.socket_path);
         }
@@ -142,7 +101,7 @@ static PROCESS_POOL: OnceLock<Arc<IsolatedProcessPool>> = OnceLock::new();
 #[cfg(unix)]
 pub(crate) fn cleanup_worker_shm(pid: u32) {
     if let Ok(entries) = std::fs::read_dir("/dev/shm") {
-        let prefix = crate::ipc::shmem::response_name_prefix(pid);
+        let prefix = format!("pyroxide_shm_res_{pid}_");
         for entry in entries.flatten() {
             let is_match = entry
                 .file_name()
@@ -181,10 +140,14 @@ pub(crate) fn get_process_pool() -> Arc<IsolatedProcessPool> {
                 if let Ok(entries) = std::fs::read_dir("/dev/shm") {
                     for entry in entries.flatten() {
                         if let Ok(filename) = entry.file_name().into_string() {
-                            if filename.starts_with("pyrox_req_")
-                                || filename.starts_with("pyrox_res_")
-                            {
-                                if let Some(pid_str) = filename.split('_').nth(2) {
+                            if filename.starts_with("pyroxide_shm_") {
+                                let parts: Vec<&str> = filename.split('_').collect();
+                                let pid_str = if filename.starts_with("pyroxide_shm_res_") {
+                                    parts.get(3)
+                                } else {
+                                    parts.get(2)
+                                };
+                                if let Some(pid_str) = pid_str {
                                     if let Ok(pid) = pid_str.parse::<i32>() {
                                         // SAFETY: signal zero only probes whether this
                                         // parsed process ID exists.
@@ -233,7 +196,7 @@ impl IsolatedProcessPool {
         if self.shutdown.load(Ordering::Acquire)
             || (get_max_tasks_per_worker() > 0 && worker.tasks_run >= get_max_tasks_per_worker())
         {
-            worker.retire();
+            drop(worker); // kills child process and cleans socket file
             return;
         }
 
@@ -278,7 +241,8 @@ impl IsolatedProcessPool {
             .map_err(|e| format!("Failed to set non-blocking on listener: {e}"))?;
 
         let mut cmd = Command::new(&python_path);
-        cmd.env("PYROXIDE_PARENT_PID", std::process::id().to_string());
+        cmd.env("PYROXIDE_WORKER", "1")
+            .env("PYROXIDE_PARENT_PID", std::process::id().to_string());
 
         if let Ok(joined_path) = std::env::join_paths(&sys_path_items) {
             cmd.env("PYTHONPATH", joined_path);
@@ -335,35 +299,65 @@ impl IsolatedProcessPool {
             return Err(format!("Failed to set stream back to blocking: {error}"));
         }
 
-        // Plugins are registered on first use, so one broken library cannot stop
-        // workers from running unrelated tasks.
-        Ok(IpcWorker {
+        let mut worker = IpcWorker {
             child,
-            stream: Some(stream),
+            stream,
             socket_path,
             socket_dir: socket_dir.take(),
             tasks_run: 0,
             registered_wasms: std::collections::HashMap::new(),
             registered_dylibs: std::collections::HashMap::new(),
             last_used: std::time::Instant::now(),
-        })
+        };
+
+        sync_registries(&mut worker)?;
+
+        Ok(worker)
     }
 }
 
 pub(crate) fn shutdown_process_pool() {
     if let Some(pool) = PROCESS_POOL.get() {
         pool.shutdown.store(true, Ordering::Release);
-        let mut workers = {
+        let workers = {
             let mut workers = pool
                 .workers
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             std::mem::take(&mut *workers)
         };
-        // Ask every worker first so that they exit in parallel.
-        workers.iter_mut().for_each(IpcWorker::request_exit);
-        workers.into_iter().for_each(IpcWorker::retire);
+        drop(workers);
     }
+}
+
+fn sync_registries(worker: &mut IpcWorker) -> Result<(), String> {
+    use crate::ipc::protocol::RequestMetadata;
+
+    for (name, registration) in crate::registry::get_wasm_registrations() {
+        let meta = RequestMetadata::RegisterWasm {
+            module: name.clone(),
+        };
+        send_registration_task(&mut worker.stream, &meta, &registration.value)
+            .map_err(|e| format!("Failed to sync WASM module {name} to worker: {e}"))?;
+        worker
+            .registered_wasms
+            .insert(name, registration.generation);
+    }
+
+    for (name, registration) in crate::registry::get_dylib_registrations() {
+        let meta = RequestMetadata::RegisterDylib {
+            plugin: name.clone(),
+            library_path: registration.value.library_path,
+            free_fn_name: registration.value.free_fn_name,
+        };
+        send_registration_task(&mut worker.stream, &meta, &[])
+            .map_err(|e| format!("Failed to sync dylib {name} to worker: {e}"))?;
+        worker
+            .registered_dylibs
+            .insert(name, registration.generation);
+    }
+
+    Ok(())
 }
 
 pub(crate) fn send_registration_task(
@@ -457,7 +451,10 @@ fn spawn_idle_reaper(pool: Arc<IsolatedProcessPool>) {
                 }
             } // Lock is dropped here
 
-            victims.into_iter().for_each(IpcWorker::retire);
+            for mut victim in victims {
+                let _ = victim.child.kill();
+                let _ = victim.child.wait();
+            }
         }
     });
 }

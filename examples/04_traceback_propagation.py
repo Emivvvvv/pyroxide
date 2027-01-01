@@ -1,21 +1,20 @@
 # -*- coding: utf-8 -*-
-import traceback
-
 from pyroxide import task
 
 
 @task
-def divide(numerator: float, denominator: float) -> float:
-    return numerator / denominator
+def divide_numbers(data: tuple) -> float:
+    a, b = data
+    return a / b  # Will raise ZeroDivisionError
 
 
 if __name__ == "__main__":
     print("--- 4. Traceback Propagation Example ---")
 
-    handle = divide(10, denominator=0)
+    handle = divide_numbers((10, 0))
     try:
         handle.result()
-    except ZeroDivisionError as error:
-        # The original exception arrives with the frames of the background thread.
-        print(f"Caught {type(error).__name__} in the main thread: {error}")
-        traceback.print_exception(type(error), error, error.__traceback__)
+    except Exception as e:
+        # The traceback from the background thread is captured and printed inside the main thread
+        print("Caught expected exception in main thread:")
+        print(f"  {type(e).__name__}: {e}")
