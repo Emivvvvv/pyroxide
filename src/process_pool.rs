@@ -43,12 +43,7 @@ impl IpcWorker {
     /// Kills the process immediately and waits until it is gone.
     /// Also kills the programs that a task started, unless they detached.
     pub(crate) fn terminate(&mut self) {
-        // Once the worker has exited by itself, its process ID may be reused.
-        if matches!(self.child.try_wait(), Ok(None)) {
-            kill_process_tree(self.child.id());
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_with_descendants(&mut self.child);
         #[cfg(unix)]
         cleanup_worker_shm(self.child.id());
     }
@@ -97,6 +92,17 @@ impl Drop for IpcWorker {
             let _ = std::fs::remove_dir_all(socket_dir);
         }
     }
+}
+
+/// Kills a worker and the programs that its task started, and waits for the
+/// worker. They can only be found while the worker still exists.
+pub(crate) fn terminate_with_descendants(worker: &mut Child) {
+    // Once the worker has exited by itself, its process ID may be reused.
+    if matches!(worker.try_wait(), Ok(None)) {
+        kill_process_tree(worker.id());
+    }
+    let _ = worker.kill();
+    let _ = worker.wait();
 }
 
 /// Kills a worker, which leads its own process group, and its descendants.

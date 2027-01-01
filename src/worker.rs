@@ -850,8 +850,7 @@ fn read_blocking_response(
         let watcher = scope.spawn(|| {
             while !finished.load(Ordering::Acquire) {
                 if let Err(reason) = limits.check() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::process_pool::terminate_with_descendants(child);
                     return Err(reason);
                 }
                 std::thread::park_timeout(LIMIT_POLL);
