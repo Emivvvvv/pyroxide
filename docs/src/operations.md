@@ -47,6 +47,10 @@ Choose queue capacity from the maximum memory you can retain while work waits, n
 only desired throughput. Submission raises `BufferError` after the queue timeout.
 Batch admission requires room for the whole batch.
 
+In an event loop, `submit_async()` waits for room without blocking other coroutines.
+For large inputs, `.map()` keeps only a few calls in the queue. Tasks held back by
+`max_concurrency` count as queued.
+
 Application code should decide whether to retry, shed load, or return a service
 error. Unbounded retries defeat backpressure.
 
@@ -77,8 +81,14 @@ approximate cross-field snapshot and may combine values from nearby moments;
 use quiescent readings for drain or leak checks. If you require a linearizable
 cross-field snapshot, open an issue with your use case.
 
+Each task counts once, whatever number of retries it needed.
+
 Counters are process-local and reset on restart. Export them with labels supplied
 by your application; Pyroxide does not run a metrics server.
+
+Pyroxide logs to the standard `pyroxide` logger. It reports the failure of a task
+whose handle was dropped before anyone read the result, so watch that logger if you
+submit work without waiting for it.
 
 ## Shutdown
 
@@ -88,7 +98,8 @@ pyroxide.shutdown(wait=True, cancel_pending=False)
 
 - The default stops admission, drains accepted work, and joins workers.
 - `cancel_pending=True` cancels work that has not started. Running in-process work
-  still completes; running isolated work is not automatically user-cancelled.
+  still completes; running isolated work is not automatically user-cancelled. A task
+  that is waiting to retry gives up with its last error.
 - `wait=False` initiates shutdown and returns promptly.
 - A Pyroxide worker task cannot call `shutdown(wait=True)` because shutdown would
   wait for that task. Use `wait=False` or shut down from another thread.

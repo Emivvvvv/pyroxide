@@ -3,6 +3,7 @@ pub(crate) mod backends;
 pub(crate) mod broker;
 pub(crate) mod config;
 pub(crate) mod ipc;
+mod memory;
 pub(crate) mod process_pool;
 pub(crate) mod py_api;
 pub(crate) mod registry;

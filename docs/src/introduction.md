@@ -42,7 +42,8 @@ bounded broker and task registry
 
 The queue applies backpressure instead of growing forever. Results have an
 explicit lifetime. The engine reports statistics and has a defined shutdown
-path. These details matter once a convenient decorator becomes production
+path. Tasks can have time, memory, and concurrency limits, retry after a failure, and
+report progress. These details matter once a convenient decorator becomes production
 infrastructure.
 
 ## Pick the boundary, not a slogan

@@ -12,6 +12,7 @@
 - [Concurrency and asyncio](concurrency_async.md)
 - [Batch submission and groups](batch_submission.md)
 - [Isolated worker processes](isolated_workers.md)
+- [Limits, retries, and progress](task_controls.md)
 - [Task cancellation](cancellation.md)
 - [Exceptions and tracebacks](tracebacks.md)
 

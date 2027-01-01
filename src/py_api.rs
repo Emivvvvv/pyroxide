@@ -12,8 +12,10 @@ use crate::registry::{
     next_registry_generation,
 };
 
+use crate::task::{ConcurrencyLimit, FinishedTasks, Progress, RetryPolicy, Task, TaskOptions};
 use object::Object;
 use pyo3::prelude::*;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pyo3::create_exception!(_pyroxide, ForkSafetyError, pyo3::exceptions::PyRuntimeError);
@@ -22,6 +24,24 @@ pyo3::create_exception!(
     TaskCancelledError,
     pyo3::exceptions::PyRuntimeError,
     "The task was cancelled before it produced a result."
+);
+pyo3::create_exception!(
+    _pyroxide,
+    TaskTimeoutError,
+    pyo3::exceptions::PyTimeoutError,
+    "An isolated task ran longer than its own timeout, and its worker was terminated."
+);
+pyo3::create_exception!(
+    _pyroxide,
+    TaskMemoryError,
+    pyo3::exceptions::PyMemoryError,
+    "An isolated task used more memory than its own limit, and its worker was terminated."
+);
+pyo3::create_exception!(
+    _pyroxide,
+    WorkerCrashedError,
+    pyo3::exceptions::PyRuntimeError,
+    "The worker process of an isolated task ended before the task did."
 );
 
 /// How long a blocking wait runs before it lets Python handle signals.
@@ -82,7 +102,8 @@ pub(crate) fn unregister_dylib(name: String) -> PyResult<()> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (plugin_name, symbol_name, payload, ffi_sig=None, isolated=false, queue_timeout_ms=None))]
+#[pyo3(signature = (plugin_name, symbol_name, payload, ffi_sig=None, isolated=false, queue_timeout_ms=None, options=None))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_dylib_task(
     py: Python<'_>,
     plugin_name: String,
@@ -91,9 +112,11 @@ pub(crate) fn submit_dylib_task(
     ffi_sig: Option<(Vec<String>, String)>,
     isolated: bool,
     queue_timeout_ms: Option<u64>,
+    options: Option<&Bound<'_, PyTaskOptions>>,
 ) -> PyResult<usize> {
     broker::check_engine_process()?;
     let py_payload = payload.into_any().unbind();
+    let options = shared_options(options);
     py.detach(move || {
         broker::submit_dylib_task(
             plugin_name,
@@ -102,12 +125,13 @@ pub(crate) fn submit_dylib_task(
             ffi_sig,
             isolated,
             queue_timeout_ms,
+            options,
         )
     })
 }
 
 #[pyfunction]
-#[pyo3(signature = (plugin_name, symbol_name, payloads, ffi_sig=None, isolated=false, queue_timeout_ms=None, payload_builder=None))]
+#[pyo3(signature = (plugin_name, symbol_name, payloads, ffi_sig=None, isolated=false, queue_timeout_ms=None, payload_builder=None, options=None))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn submit_dylib_batch(
     py: Python<'_>,
@@ -118,10 +142,12 @@ pub(crate) fn submit_dylib_batch(
     isolated: bool,
     queue_timeout_ms: Option<u64>,
     payload_builder: Option<Bound<'_, PyAny>>,
+    options: Option<&Bound<'_, PyTaskOptions>>,
 ) -> PyResult<Vec<usize>> {
     broker::check_engine_process()?;
     let batch_len = payloads.len();
     let py_payloads = payloads.unbind();
+    let options = shared_options(options);
     let py_payload_builder = payload_builder.map(Bound::unbind);
     py.detach(move || {
         broker::submit_dylib_batch(
@@ -133,6 +159,7 @@ pub(crate) fn submit_dylib_batch(
             isolated,
             queue_timeout_ms,
             py_payload_builder,
+            options,
         )
     })
 }
@@ -243,35 +270,78 @@ pub(crate) fn submit_wasm_batch(
     })
 }
 
+/// Settings that all tasks of one decorated function share.
+#[pyclass(frozen, name = "TaskOptions")]
+pub(crate) struct PyTaskOptions {
+    options: Arc<TaskOptions>,
+}
+
+#[pymethods]
+impl PyTaskOptions {
+    /// `retry` is `(retries, first delay in milliseconds, exception classes)`.
+    #[new]
+    #[pyo3(signature = (*, timeout_ms=None, memory_limit_bytes=None, retry=None, max_concurrency=None))]
+    fn new(
+        timeout_ms: Option<u64>,
+        memory_limit_bytes: Option<u64>,
+        retry: Option<(u32, u64, Py<PyAny>)>,
+        max_concurrency: Option<usize>,
+    ) -> Self {
+        Self {
+            options: Arc::new(TaskOptions {
+                timeout: timeout_ms.map(Duration::from_millis),
+                memory_limit_bytes,
+                retry: retry.map(|(retries, delay_ms, retry_on)| RetryPolicy {
+                    retries,
+                    delay: Duration::from_millis(delay_ms),
+                    retry_on,
+                }),
+                concurrency: max_concurrency.map(ConcurrencyLimit::new),
+            }),
+        }
+    }
+}
+
+fn shared_options(options: Option<&Bound<'_, PyTaskOptions>>) -> Arc<TaskOptions> {
+    options.map_or_else(Arc::default, |options| Arc::clone(&options.get().options))
+}
+
 #[pyfunction]
-#[pyo3(signature = (callable, payload, isolated=false, queue_timeout_ms=None))]
+#[pyo3(signature = (callable, payload, isolated=false, queue_timeout_ms=None, options=None))]
 pub(crate) fn submit_task(
     py: Python<'_>,
     callable: Option<Bound<'_, PyAny>>,
     payload: Bound<'_, PyAny>,
     isolated: bool,
     queue_timeout_ms: Option<u64>,
+    options: Option<&Bound<'_, PyTaskOptions>>,
 ) -> PyResult<usize> {
     broker::check_engine_process()?;
-    let py_callable = callable.map(|c| c.into_any().unbind());
-    let py_payload = payload.into_any().unbind();
+    let callable = callable.ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err("No callable provided for Python task")
+    })?;
+    let options = shared_options(options);
+    let task =
+        broker::build_python_task(py, callable.unbind(), payload.unbind(), isolated, options)?;
 
-    py.detach(move || broker::submit_task(py_callable, py_payload, isolated, queue_timeout_ms))
+    py.detach(move || broker::enqueue_task(task, queue_timeout_ms))
 }
 
 #[pyfunction]
-#[pyo3(signature = (callable, payloads, isolated=false, queue_timeout_ms=None))]
+#[pyo3(signature = (callable, payloads, isolated=false, queue_timeout_ms=None, options=None))]
 pub(crate) fn submit_batch(
     py: Python<'_>,
     callable: Option<Bound<'_, PyAny>>,
     payloads: Bound<'_, pyo3::types::PyList>,
     isolated: bool,
     queue_timeout_ms: Option<u64>,
+    options: Option<&Bound<'_, PyTaskOptions>>,
 ) -> PyResult<Vec<usize>> {
     broker::check_engine_process()?;
     let py_callable = callable.map(|c| c.into_any().unbind());
     let batch_len = payloads.len();
     let py_payloads = payloads.unbind();
+    let options = shared_options(options);
 
     py.detach(move || {
         broker::submit_batch(
@@ -279,9 +349,118 @@ pub(crate) fn submit_batch(
             py_payloads,
             batch_len,
             isolated,
+            options,
             queue_timeout_ms,
         )
     })
+}
+
+/// Publish how far the current task has come.
+///
+/// The value replaces the previous one and appears as ``TaskHandle.progress``.
+/// It can be any object, but an isolated task must be able to pickle it. Outside
+/// a task the call does nothing, so the function stays easy to call directly.
+#[pyfunction]
+pub(crate) fn report_progress(py: Python<'_>, value: Bound<'_, PyAny>) -> PyResult<()> {
+    if let Some(task) = crate::worker::current_task() {
+        task.set_progress(Progress::Value(value.unbind()));
+        return Ok(());
+    }
+    if !crate::worker_process::is_running_task() {
+        return Ok(());
+    }
+    let pickled: Vec<u8> = PyModule::import(py, "pickle")?
+        .call_method1("dumps", (value,))?
+        .extract()?;
+    py.detach(|| crate::worker_process::send_progress(&pickled))
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+}
+
+#[pyfunction]
+pub(crate) fn get_progress(py: Python<'_>, task_id: usize) -> PyResult<Option<Py<PyAny>>> {
+    broker::check_engine_process()?;
+    let task = find_task(task_id)?;
+    let pickled = match &*task.progress.lock().unwrap_or_else(|e| e.into_inner()) {
+        None => return Ok(None),
+        Some(Progress::Value(value)) => return Ok(Some(value.clone_ref(py))),
+        Some(Progress::Pickled(bytes)) => pyo3::types::PyBytes::new(py, bytes),
+    };
+    let value = PyModule::import(py, "pickle")?.call_method1("loads", (pickled,))?;
+    Ok(Some(value.unbind()))
+}
+
+/// Reports whether a submission would be accepted or refused without waiting.
+#[pyfunction]
+pub(crate) fn queue_has_room() -> PyResult<bool> {
+    broker::queue_has_room()
+}
+
+/// Return whether ``cancel()`` was called on the task that is running this code.
+///
+/// Python code on a thread cannot be interrupted from outside. A long in-process
+/// task can check this between steps, and either return early or raise
+/// ``TaskCancelledError``, which marks the task as cancelled. Outside a task the
+/// answer is always ``False``. It is also ``False`` in isolated tasks, because
+/// cancelling one terminates its worker.
+#[pyfunction]
+pub(crate) fn cancel_requested() -> bool {
+    crate::worker::current_task_cancel_requested()
+}
+
+/// Hands out watched tasks in the order in which they finish.
+#[pyclass(frozen)]
+pub(crate) struct CompletionQueue {
+    finished: Arc<FinishedTasks>,
+}
+
+#[pymethods]
+impl CompletionQueue {
+    #[new]
+    fn new() -> Self {
+        Self {
+            finished: Arc::default(),
+        }
+    }
+
+    fn watch(&self, task_id: usize) -> PyResult<()> {
+        broker::check_engine_process()?;
+        find_task(task_id)?.watch(task_id, &self.finished);
+        Ok(())
+    }
+
+    /// Returns the next finished task ID, or None after `timeout_ms`.
+    #[pyo3(signature = (timeout_ms=None))]
+    fn next(&self, py: Python<'_>, timeout_ms: Option<u64>) -> PyResult<Option<usize>> {
+        wait_with_signals(py, timeout_ms, |slice| self.finished.pop(slice))
+    }
+}
+
+/// Logs a failure that no handle is left to raise.
+pub(crate) fn report_lost_failure(
+    py: Python<'_>,
+    kind: &crate::task::TaskKind,
+    error: PyErr,
+) -> PyResult<()> {
+    use crate::task::TaskKind;
+
+    let source = match kind {
+        TaskKind::PythonCall { callable, .. } => callable.clone_ref(py),
+        TaskKind::Wasm {
+            module: library,
+            function,
+            ..
+        }
+        | TaskKind::Dylib {
+            plugin: library,
+            symbol: function,
+            ..
+        } => pyo3::types::PyString::new(py, &format!("{library}.{function}"))
+            .into_any()
+            .unbind(),
+    };
+    PyModule::import(py, "pyroxide._task_calls")?
+        .call_method1("log_lost_failure", (source, error))?;
+    Ok(())
 }
 
 #[pyfunction]
@@ -309,9 +488,27 @@ pub(crate) fn wait_status(
     timeout_ms: Option<u64>,
 ) -> PyResult<String> {
     broker::check_engine_process()?;
-    let task = broker::find_task(task_id).ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!("Task ID {task_id} not found"))
+    let task = find_task(task_id)?;
+    wait_with_signals(py, timeout_ms, |slice| {
+        broker::wait_for_completion(&task, slice).then_some(())
     })?;
+    let status = task.status.load(std::sync::atomic::Ordering::Acquire);
+    Ok(crate::task::TaskStatus::to_status_string(status))
+}
+
+fn find_task(task_id: usize) -> PyResult<Arc<Task>> {
+    broker::find_task(task_id).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err(format!("Task ID {task_id} not found"))
+    })
+}
+
+/// Repeats a short blocking wait until it returns something or the timeout
+/// passes, and lets Python handle signals such as Ctrl-C in between.
+fn wait_with_signals<T: Send>(
+    py: Python<'_>,
+    timeout_ms: Option<u64>,
+    wait: impl Fn(Duration) -> Option<T> + Sync,
+) -> PyResult<Option<T>> {
     // An unrepresentable deadline is far enough away to mean "no deadline".
     let deadline = timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     loop {
@@ -320,10 +517,9 @@ pub(crate) fn wait_status(
                 .saturating_duration_since(Instant::now())
                 .min(SIGNAL_CHECK_INTERVAL)
         });
-        let finished = py.detach(|| broker::wait_for_completion(&task, slice));
-        if finished || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            let status = task.status.load(std::sync::atomic::Ordering::Acquire);
-            return Ok(crate::task::TaskStatus::to_status_string(status));
+        let outcome = py.detach(|| wait(slice));
+        if outcome.is_some() || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Ok(outcome);
         }
         py.check_signals()?;
     }
@@ -443,9 +639,9 @@ pub(crate) fn start_worker_loop(py: Python<'_>, socket_path: String) -> PyResult
 }
 
 #[pyfunction]
-pub(crate) fn set_autofree(task_id: usize) -> PyResult<()> {
+pub(crate) fn abandon_task(task_id: usize, report_failure: bool) -> PyResult<()> {
     broker::check_engine_process()?;
-    broker::set_autofree(task_id);
+    broker::abandon_task(task_id, report_failure);
     Ok(())
 }
 
@@ -492,6 +688,15 @@ pub(crate) fn unregister_async_waker(fd: std::os::fd::RawFd) -> bool {
 pub(crate) fn register_py_module(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ForkSafetyError", _py.get_type::<ForkSafetyError>())?;
     m.add("TaskCancelledError", _py.get_type::<TaskCancelledError>())?;
+    m.add("TaskTimeoutError", _py.get_type::<TaskTimeoutError>())?;
+    m.add("TaskMemoryError", _py.get_type::<TaskMemoryError>())?;
+    m.add("WorkerCrashedError", _py.get_type::<WorkerCrashedError>())?;
+    m.add_class::<PyTaskOptions>()?;
+    m.add_class::<CompletionQueue>()?;
+    m.add_function(wrap_pyfunction!(report_progress, m)?)?;
+    m.add_function(wrap_pyfunction!(get_progress, m)?)?;
+    m.add_function(wrap_pyfunction!(cancel_requested, m)?)?;
+    m.add_function(wrap_pyfunction!(queue_has_room, m)?)?;
     m.add_function(wrap_pyfunction!(set_global_wasm_memory_limit_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(set_global_wasm_timeout_ms, m)?)?;
     m.add_function(wrap_pyfunction!(set_global_queue_timeout_ms, m)?)?;
@@ -516,7 +721,7 @@ pub(crate) fn register_py_module(_py: Python, m: &Bound<'_, PyModule>) -> PyResu
     m.add_function(wrap_pyfunction!(get_dylib_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(get_dylib_path, m)?)?;
     m.add_function(wrap_pyfunction!(start_worker_loop, m)?)?;
-    m.add_function(wrap_pyfunction!(set_autofree, m)?)?;
+    m.add_function(wrap_pyfunction!(abandon_task, m)?)?;
     m.add_function(wrap_pyfunction!(shutdown_engine, m)?)?;
     m.add_function(wrap_pyfunction!(get_engine_stats, m)?)?;
     #[cfg(debug_assertions)]

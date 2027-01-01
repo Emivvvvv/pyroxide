@@ -6,6 +6,8 @@ use interprocess::local_socket::LocalSocketStream;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyModule};
 use std::io::Read;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(unix)]
 fn cleanup_socket_path(socket_path: &str) {
@@ -45,6 +47,61 @@ unsafe extern "system" {
     fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
     fn GetLastError() -> u32;
     fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
+}
+
+/// The connection to the broker while a task runs. Only then may code other than
+/// the worker loop write to it. The loop takes it back for the response.
+static TASK_CONNECTION: Mutex<Option<LocalSocketStream>> = Mutex::new(None);
+
+fn task_connection() -> std::sync::MutexGuard<'static, Option<LocalSocketStream>> {
+    TASK_CONNECTION
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Whether this process is an isolated worker that is running a task.
+pub(crate) fn is_running_task() -> bool {
+    task_connection().is_some()
+}
+
+/// Sends a pickled progress value. Does nothing if the task has just ended.
+pub(crate) fn send_progress(pickled: &[u8]) -> Result<(), String> {
+    match task_connection().as_mut() {
+        Some(stream) => write_response(stream, true, FrameFlags::progress(), pickled),
+        None => Ok(()),
+    }
+}
+
+/// Runs `work` while a second thread checks the memory of this process. Over
+/// the limit, that thread tells the broker, which then kills this worker.
+fn with_memory_limit<T>(limit: Option<u64>, work: impl FnOnce() -> T) -> T {
+    const MEMORY_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+    let Some(limit) = limit else {
+        return work();
+    };
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while !finished.load(Ordering::Acquire) {
+                if crate::memory::private_bytes().is_some_and(|used| used > limit) {
+                    if let Some(mut stream) = task_connection().take() {
+                        let _ =
+                            write_response(&mut stream, false, FrameFlags::memory_exceeded(), &[]);
+                        // Closing a pipe can discard what the broker has not
+                        // read yet, so keep it open until the process is gone.
+                        std::mem::forget(stream);
+                    }
+                    return;
+                }
+                std::thread::park_timeout(MEMORY_POLL);
+            }
+        });
+        let outcome = work();
+        finished.store(true, Ordering::Release);
+        watcher.thread().unpark();
+        outcome
+    })
 }
 
 /// Start the high-performance worker IPC loop.
@@ -154,6 +211,8 @@ pub fn start_worker_loop(socket_path: &str) -> Result<(), String> {
     // Keep track of the last response SHM so it stays alive until the broker reads it,
     // and is dropped when we start processing the next task or exit.
     let mut _last_response_shm: Option<ShmemGuard> = None;
+    let mut memory_limit = None;
+    let mut tasks_run = 0u64;
 
     loop {
         // Drop the previous response SHM now that the master has definitely finished reading it and started a new task
@@ -163,6 +222,26 @@ pub fn start_worker_loop(socket_path: &str) -> Result<(), String> {
             // Stream closed between tasks, so the worker terminates gracefully.
             break;
         };
+
+        if let RequestMetadata::LimitMemory { bytes } = meta {
+            let refusal = match crate::memory::private_bytes() {
+                None => Some("Memory limits are not supported on this platform"),
+                // Earlier tasks left too much behind to judge the next one
+                // fairly. The broker replaces this worker.
+                Some(used) if tasks_run > 0 && used > bytes / 2 => {
+                    Some("The worker already uses too much memory")
+                }
+                Some(_) => None,
+            };
+            memory_limit = Some(bytes);
+            write_response(
+                &mut stream,
+                refusal.is_none(),
+                FrameFlags::inline(),
+                refusal.unwrap_or_default().as_bytes(),
+            )?;
+            continue;
+        }
 
         let request_shm = if flags.uses_shared_memory() {
             let opened = decode_reference(&payload_bytes)
@@ -189,8 +268,17 @@ pub fn start_worker_loop(socket_path: &str) -> Result<(), String> {
         };
 
         // Process Task
+        *task_connection() = Some(stream);
         let (mut success, mut response_flags, mut response_bytes) =
-            execute_worker_task(&meta, actual_payload_slice);
+            with_memory_limit(memory_limit.take(), || {
+                execute_worker_task(&meta, actual_payload_slice)
+            });
+        tasks_run += 1;
+        let Some(connection) = task_connection().take() else {
+            // The task went over its memory limit just before it ended.
+            break;
+        };
+        stream = connection;
 
         if let Err(error) = crate::config::checked_ipc_len(
             response_bytes.len() as u64,
@@ -250,7 +338,9 @@ fn execute_worker_task(meta: &RequestMetadata, payload: &[u8]) -> (bool, FrameFl
 
 fn execute_plugin_request(meta: &RequestMetadata, payload: &[u8]) -> (bool, Vec<u8>) {
     match meta {
-        RequestMetadata::Python => (false, b"Not a plugin request".to_vec()),
+        RequestMetadata::Python | RequestMetadata::LimitMemory { .. } => {
+            (false, b"Not a plugin request".to_vec())
+        }
         RequestMetadata::Wasm {
             module,
             function,

@@ -4,6 +4,7 @@ import functools
 from typing import Any
 
 from ._pyroxide import register_wasm_module, submit_wasm_batch, submit_wasm_task
+from ._task_calls import add_submission_methods
 from .config import (
     _get_scoped_queue_timeout_ms,
     _get_scoped_wasm_memory_limit_bytes,
@@ -62,7 +63,8 @@ def wasm_task(module_name: str, func_name: str = "run", *, isolated: bool = Fals
     """
     Decorator to submit string or byte payloads to be processed by a registered WASM module.
 
-    The decorated function also has ``.batch(payloads)``.
+    The decorated function also has ``.batch(payloads)``, ``.map(payloads)``, and
+    ``.submit_async(payload)``, like the functions that ``@task`` creates.
     """
 
     def decorator(func):
@@ -74,6 +76,7 @@ def wasm_task(module_name: str, func_name: str = "run", *, isolated: bool = Fals
             return _submit_many(module_name, func_name, payloads, isolated)
 
         setattr(wrapper, "batch", batch)
+        add_submission_methods(wrapper, isolated=isolated)
         return wrapper
 
     return decorator
@@ -94,6 +97,7 @@ class WasmProxy:
             return _submit_many(self._module_name, func_name, payloads, self._isolated)
 
         setattr(wasm_method, "batch", wasm_batch)
+        add_submission_methods(wasm_method, isolated=self._isolated)
         return wasm_method
 
 

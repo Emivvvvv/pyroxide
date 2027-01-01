@@ -1,9 +1,14 @@
 """Python side of isolated execution: calls, results, and exceptions."""
 
+import os
 import pickle
+import runpy
 import sys
 import traceback
+from types import ModuleType
 from typing import Any, Callable
+
+from ._task_calls import call_task_function
 
 # Set by the worker entry point. Only that process runs tasks inline; programs
 # it starts are ordinary Pyroxide hosts.
@@ -21,30 +26,92 @@ class RemoteTraceback(Exception):
         return f'\n"""\n{self.text}"""'
 
 
+def _main_module_reference() -> tuple[str, str]:
+    """Describes how another process can load this program's main module."""
+    main = sys.modules["__main__"]
+    # A class that a worker sends back belongs to its copy of the main module.
+    sys.modules.setdefault("__mp_main__", main)
+    spec = getattr(main, "__spec__", None)
+    if spec is not None and spec.name:
+        return "module", spec.name
+    path = getattr(main, "__file__", None)
+    if path is None or not os.path.isfile(path):
+        raise RuntimeError(
+            "An isolated task defined in an interactive session cannot be loaded "
+            "by its worker. Define it in a module and import it."
+        )
+    return "path", os.path.abspath(path)
+
+
+def _load_main_module(kind: str, location: str) -> Any:
+    """Loads the submitting program's main module into this worker, once.
+
+    This follows ``multiprocessing``: the module runs under another name, so code
+    below ``if __name__ == "__main__":`` does not run again.
+    """
+    loaded = sys.modules.get("__mp_main__")
+    if loaded is None:
+        loaded = ModuleType("__mp_main__")
+        if kind == "module":
+            content = runpy.run_module(
+                location, run_name="__mp_main__", alter_sys=True
+            )
+        else:
+            content = runpy.run_path(location, run_name="__mp_main__")
+        loaded.__dict__.update(content)
+        sys.modules["__main__"] = sys.modules["__mp_main__"] = loaded
+    return loaded
+
+
 class IsolatedCallable:
     """Picklable call that runs a task's original function in the worker.
 
     Pickle finds a decorated function by its module-level name, which refers to
     the submitting wrapper. This class unwraps it again on the other side.
+
+    It has no pickling methods of its own on purpose. The engine pickles on a
+    thread without a Python frame, and the first frame there is not free.
     """
 
-    def __init__(self, target: Callable) -> None:
+    def __init__(self, target: Callable, spread: bool) -> None:
         self._target = target
+        self._spread = spread
+
+    @property
+    def task_name(self) -> str:
+        return getattr(self._target, "__qualname__", repr(self._target))
 
     def __call__(self, payload: Any) -> Any:
-        return getattr(self._target, "__pyroxide_function__", self._target)(payload)
+        function = getattr(self._target, "__pyroxide_function__", self._target)
+        args, kwargs = payload if self._spread else ((payload,), {})
+        return call_task_function(function, args, kwargs)
 
 
-class CallWithArguments:
-    """Adapts a function to the engine's single-payload call."""
+class _MainModuleCallable(IsolatedCallable):
+    """A call to a function that the main module defines.
 
-    def __init__(self, function: Callable) -> None:
-        self._function = function
+    The worker's own main module is a different one, so it loads the caller's.
+    """
 
-    def __call__(self, payload: tuple[tuple, dict]) -> Any:
-        args, kwargs = payload
-        function = getattr(self._function, "__pyroxide_function__", self._function)
-        return function(*args, **kwargs)
+    def __reduce__(self) -> tuple:
+        name = self._target.__qualname__
+        return _load_from_main, (_main_module_reference(), name, self._spread)
+
+
+def _load_from_main(
+    reference: tuple[str, str], qualname: str, spread: bool
+) -> IsolatedCallable:
+    target: Any = _load_main_module(*reference)
+    for component in qualname.split("."):
+        target = getattr(target, component)
+    return IsolatedCallable(target, spread)
+
+
+def isolated_callable(target: Callable, spread: bool) -> IsolatedCallable:
+    """Wraps a task function for the trip to an isolated worker."""
+    if getattr(target, "__module__", None) == "__main__":
+        return _MainModuleCallable(target, spread)
+    return IsolatedCallable(target, spread)
 
 
 def _describe(error: BaseException) -> str:

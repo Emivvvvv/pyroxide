@@ -18,8 +18,8 @@ results = [handle.result() for handle in handles]
 
 Batch admission reserves capacity for the entire input before creating task
 records. If the queue cannot accept the whole batch before the queue timeout,
-`.batch()` raises `BufferError` and accepts none of it. An empty input returns an
-empty list.
+`.batch()` raises `BufferError` and accepts none of it. A batch larger than the
+whole queue is rejected at once. An empty input returns an empty list.
 
 Batching is an API and admission convenience. It does not promise one internal
 lock acquisition or a fixed speedup; measure it for your workload.
@@ -38,6 +38,40 @@ For Python tasks with several arguments, call the task once per item:
 ```python
 handles = [resize(image, width=200) for image in images]
 ```
+
+## Large or endless input
+
+`.map()` works like the built-in `map()`, but runs the calls as tasks:
+
+```python
+for thumbnail in resize.map(images):
+    save(thumbnail)
+```
+
+It yields plain results in input order. At most `buffersize` calls are submitted
+ahead of the result you are reading, twice the number of workers by default. The
+input can be larger than the queue, or a generator that never ends. Several
+iterables become several arguments, as in `add.map(lefts, rights)`.
+
+The first failure is raised where its result would have been, and ends the
+iteration. Calls that are still ahead are then cancelled if they have not started.
+The same happens when you close the iterator.
+
+## Results as they finish
+
+`as_completed()` yields handles in the order in which their tasks finish:
+
+```python
+from pyroxide import as_completed
+
+handles = [download(url) for url in urls]
+for handle in as_completed(handles, timeout_sec=60):
+    print(handle.result())
+```
+
+It accepts handles of every kind, mixed as you like. A handle whose result was
+already consumed cannot be waited for again. `TimeoutError` means that some tasks
+were still unfinished at the deadline; they keep running.
 
 ## Task groups
 

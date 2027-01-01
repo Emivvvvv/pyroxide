@@ -41,8 +41,15 @@ Two kinds of exception become a `RuntimeError` that keeps the original text:
 | --- | --- |
 | The task was cancelled | `TaskCancelledError`, a subclass of `RuntimeError` |
 | The wait timed out | `TimeoutError` |
-| WASM trap, native call error, IPC failure, or worker crash | `RuntimeError` |
+| The task ran past its own `timeout` | `TaskTimeoutError`, a subclass of `TimeoutError` |
+| The task went over `memory_limit_bytes` | `TaskMemoryError`, a subclass of `MemoryError` |
+| The isolated worker crashed | `WorkerCrashedError`, a subclass of `RuntimeError` |
+| WASM trap, native call error, or IPC failure | `RuntimeError` |
 | Arguments of an isolated task cannot be pickled | The error raised by `pickle` |
+
+A failure that nobody reads is not silent. If a handle is dropped first, the
+exception goes to the `pyroxide` logger. See
+[Tasks nobody waits for](task_controls.md#tasks-nobody-waits-for).
 
 A native crash in the main process cannot be converted into a Python exception;
 use process isolation for crash containment.

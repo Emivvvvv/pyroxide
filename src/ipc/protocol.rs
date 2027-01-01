@@ -4,6 +4,7 @@ pub(crate) const REQUEST_KIND_DYLIB: u8 = 2;
 pub(crate) const REQUEST_KIND_REGISTER_WASM: u8 = 10;
 pub(crate) const REQUEST_KIND_REGISTER_DYLIB: u8 = 11;
 pub(crate) const REQUEST_KIND_UNREGISTER_DYLIB: u8 = 12;
+pub(crate) const REQUEST_KIND_LIMIT_MEMORY: u8 = 13;
 
 pub(crate) const REQUEST_HEADER_LEN: usize = 14;
 pub(crate) const RESPONSE_HEADER_LEN: usize = 10;
@@ -14,6 +15,10 @@ pub(crate) struct FrameFlags(u8);
 impl FrameFlags {
     const SHARED_MEMORY: u8 = 1;
     const PICKLED_EXCEPTION: u8 = 2;
+    const PROGRESS: u8 = 4;
+    const MEMORY_EXCEEDED: u8 = 8;
+    const ALL: u8 =
+        Self::SHARED_MEMORY | Self::PICKLED_EXCEPTION | Self::PROGRESS | Self::MEMORY_EXCEEDED;
 
     pub(crate) const fn inline() -> Self {
         Self(0)
@@ -28,8 +33,18 @@ impl FrameFlags {
         Self(Self::PICKLED_EXCEPTION)
     }
 
+    /// Marks a pickled progress report. The response of the task still follows.
+    pub(crate) const fn progress() -> Self {
+        Self(Self::PROGRESS)
+    }
+
+    /// Marks the last frame of a worker that went over the task's memory limit.
+    pub(crate) const fn memory_exceeded() -> Self {
+        Self(Self::MEMORY_EXCEEDED)
+    }
+
     pub(crate) fn decode(raw: u8) -> Result<Self, String> {
-        if raw & !(Self::SHARED_MEMORY | Self::PICKLED_EXCEPTION) != 0 {
+        if raw & !Self::ALL != 0 {
             return Err(format!("Unsupported IPC frame flags: {raw:#04x}"));
         }
         Ok(Self(raw))
@@ -45,6 +60,14 @@ impl FrameFlags {
 
     pub(crate) const fn is_pickled_exception(self) -> bool {
         self.0 & Self::PICKLED_EXCEPTION != 0
+    }
+
+    pub(crate) const fn is_progress(self) -> bool {
+        self.0 & Self::PROGRESS != 0
+    }
+
+    pub(crate) const fn is_memory_exceeded(self) -> bool {
+        self.0 & Self::MEMORY_EXCEEDED != 0
     }
 }
 
@@ -168,7 +191,8 @@ fn validate_request_kind(kind: u8) -> Result<(), String> {
         | REQUEST_KIND_DYLIB
         | REQUEST_KIND_REGISTER_WASM
         | REQUEST_KIND_REGISTER_DYLIB
-        | REQUEST_KIND_UNREGISTER_DYLIB => Ok(()),
+        | REQUEST_KIND_UNREGISTER_DYLIB
+        | REQUEST_KIND_LIMIT_MEMORY => Ok(()),
         _ => Err(format!("Unknown request kind: {kind}")),
     }
 }
@@ -198,6 +222,10 @@ pub(crate) enum RequestMetadata {
     UnregisterDylib {
         plugin: String,
     },
+    /// Limits the worker's private memory during its next task.
+    LimitMemory {
+        bytes: u64,
+    },
 }
 
 impl RequestMetadata {
@@ -209,6 +237,7 @@ impl RequestMetadata {
             Self::RegisterWasm { .. } => REQUEST_KIND_REGISTER_WASM,
             Self::RegisterDylib { .. } => REQUEST_KIND_REGISTER_DYLIB,
             Self::UnregisterDylib { .. } => REQUEST_KIND_UNREGISTER_DYLIB,
+            Self::LimitMemory { .. } => REQUEST_KIND_LIMIT_MEMORY,
         }
     }
 
@@ -266,6 +295,7 @@ impl RequestMetadata {
             Self::UnregisterDylib { plugin } => {
                 encode_str(&mut buf, plugin);
             }
+            Self::LimitMemory { bytes } => buf.extend_from_slice(&bytes.to_be_bytes()),
         }
         buf
     }
@@ -352,6 +382,9 @@ impl RequestMetadata {
                 let plugin = decode_str(&mut cursor)?;
                 Ok(Self::UnregisterDylib { plugin })
             }
+            REQUEST_KIND_LIMIT_MEMORY => Ok(Self::LimitMemory {
+                bytes: decode_u64(&mut cursor)?,
+            }),
             _ => Err(format!("Unknown request kind: {kind}")),
         }?;
 
@@ -432,6 +465,12 @@ mod tests {
     }
 
     #[test]
+    fn memory_limit_request_roundtrips() {
+        let meta = RequestMetadata::LimitMemory { bytes: 1 << 40 };
+        assert_eq!(RequestMetadata::decode(&meta.encode()).unwrap(), meta);
+    }
+
+    #[test]
     fn test_decode_hostile_trailing_bytes() {
         let meta = RequestMetadata::Python;
         let mut encoded = meta.encode();
@@ -469,7 +508,12 @@ mod tests {
             FrameFlags::decode(2).unwrap(),
             FrameFlags::pickled_exception()
         );
-        assert!(FrameFlags::decode(4).is_err());
+        assert_eq!(FrameFlags::decode(4).unwrap(), FrameFlags::progress());
+        assert_eq!(
+            FrameFlags::decode(8).unwrap(),
+            FrameFlags::memory_exceeded()
+        );
+        assert!(FrameFlags::decode(16).is_err());
         assert!(FrameFlags::decode(u8::MAX).is_err());
     }
 
@@ -492,6 +536,6 @@ mod tests {
         assert_eq!(ResponseHeader::decode(header.encode()).unwrap(), header);
 
         assert!(ResponseHeader::decode([2, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
-        assert!(ResponseHeader::decode([1, 4, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(ResponseHeader::decode([1, 16, 0, 0, 0, 0, 0, 0, 0, 0]).is_err());
     }
 }

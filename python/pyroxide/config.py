@@ -10,6 +10,7 @@ from ._pyroxide import (
     set_global_wasm_memory_limit_bytes,
     set_global_wasm_timeout_ms,
 )
+from ._task_calls import queue_timeout_override
 
 __all__ = [
     "is_free_threaded",
@@ -41,7 +42,8 @@ def _get_scoped_wasm_memory_limit_bytes() -> Optional[int]:
 
 
 def _get_scoped_queue_timeout_ms() -> Optional[int]:
-    return _queue_timeout_var.get()
+    override = queue_timeout_override()
+    return _queue_timeout_var.get() if override is None else override
 
 
 def _positive_int(value: int, name: str) -> int:

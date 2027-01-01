@@ -115,7 +115,7 @@ print(math.scale(100, 1.5).result())
 
 Primitive names are `i32`, `i64`, `f32`, and `f64`, with up to eight
 arguments. The dispatcher supports a defined subset of their possible
-combinations; see [the exact signature matrix](universal_ffi.md#supported-signatures).
+combinations; see [the exact signature matrix](universal_ffi.md#supported-signature-shapes).
 An unsupported combination raises `RuntimeError`. A declaration that is
 accepted but does not match the real export is undefined behavior.
 

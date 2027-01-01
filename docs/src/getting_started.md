@@ -58,7 +58,8 @@ handle.close()
 ```
 
 `close()` releases a terminal record. If work is still running, it marks the
-record for automatic release after completion. A context manager does the same
+record for automatic release after completion. A failure is then discarded
+silently, while dropping a handle without closing it logs the failure. A context manager does the same
 cleanup:
 
 ```python
@@ -98,6 +99,7 @@ running in-process work cannot be safely interrupted. Read
 - [Choose threads, processes, WASM, or native execution](execution_modes.md).
 - [Submit related payloads as a batch](batch_submission.md).
 - [Run CPU-bound Python in an isolated process](isolated_workers.md).
+- [Limit, retry, and follow tasks](task_controls.md).
 - [Prepare the engine for production](operations.md).
 
 Shut Pyroxide down during application teardown:

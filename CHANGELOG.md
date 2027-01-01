@@ -9,6 +9,18 @@ change before final 1.0 when required to correct a safety or compatibility issue
 
 - Tasks accept normal positional and keyword arguments.
 - `await handle` returns the result of a task.
+- `@task(timeout=...)` and `@task(memory_limit_bytes=...)` stop isolated tasks that
+  take too long or use too much memory. `@dylib_task` and `load_dylib()` accept both.
+- `@task(max_concurrency=...)` limits how many tasks of a function run at once.
+- `@task(retries=..., retry_delay=..., retry_on=...)` runs failed tasks again.
+- `report_progress()` in a task, and `TaskHandle.progress` to read it.
+- `cancel_requested()` lets a running in-process task notice `cancel()`.
+- `as_completed()` yields handles in the order in which their tasks finish.
+- `.map()` runs tasks over input that is larger than the queue.
+- `.submit_async()` waits for queue space without blocking the event loop.
+- `async def` functions work as tasks. Before, `result()` returned a coroutine.
+- Isolated tasks can be defined in the script that runs them.
+- `TaskTimeoutError`, `TaskMemoryError`, and `WorkerCrashedError`.
 - `TaskCancelledError`, a subclass of `RuntimeError`.
 - `.batch()` on functions decorated with `@wasm_task`.
 - `compile_rust(dependencies=...)` accepts tables such as
@@ -21,6 +33,12 @@ change before final 1.0 when required to correct a safety or compatibility issue
   `__cause__`.
 - **Breaking:** a `@task` called inside an isolated worker returns a finished handle
   instead of the plain value.
+- In-process tasks run in a copy of their caller's `contextvars` context.
+- A failure that nobody read is logged to the `pyroxide` logger when its handle is
+  dropped.
+- Terminating an isolated worker also terminates the programs its task started.
+  Workers on Unix run in their own process groups, so Ctrl-C does not reach them.
+- A batch larger than the queue is rejected at once, with a hint to use `.map()`.
 - **Breaking:** `load_dylib()` raises `ValueError` when a library cannot be loaded.
 - Isolated workers exit normally when they are recycled, idle, or shut down, so
   `atexit` handlers run.
@@ -29,6 +47,7 @@ change before final 1.0 when required to correct a safety or compatibility issue
 
 ### Fixed
 
+- A task whose handle was dropped at the moment it finished could stay in memory.
 - Large byte payloads for isolated WASM and native tasks gained trailing zero bytes
   on macOS. Windows always fell back to the slower pipe for most large payloads.
 - Applications that compiled different libraries under one name could run each

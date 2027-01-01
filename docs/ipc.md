@@ -31,6 +31,10 @@ Supported request kinds are:
 | 10 | Register WebAssembly |
 | 11 | Register native library |
 | 12 | Unregister native library |
+| 13 | Limit private memory during the next task |
+
+A worker refuses request 13 if earlier tasks left more than half of the limit in
+use. The parent then replaces the worker.
 
 ## Response frame
 
@@ -45,14 +49,21 @@ Each response is:
 
 The fixed header is 10 bytes. Success must be exactly zero or one.
 
+While a task runs, any number of progress frames may precede its response. They use
+the same layout with flag bit 2, and their payload is a pickled value. A frame with
+flag bit 3 replaces the response when the worker goes over its memory limit. The
+worker sends nothing after it, and the parent terminates the process.
+
 ## Flags
 
-Two bits are defined:
+Four bits are defined:
 
 | Bit | Meaning |
 | ---: | --- |
 | 0 | Payload bytes contain a shared-memory reference |
 | 1 | Failed response whose payload is a serialized Python exception |
+| 2 | Progress report; the response still follows |
+| 3 | The worker went over its memory limit |
 
 All other bits are rejected. Inline frames use zero. This validation prevents
 two processes from interpreting the same bytes differently.
@@ -93,9 +104,12 @@ parent acknowledges that it opened and consumed the mapping.
 
 - `ipc::protocol` owns typed headers, flags, and metadata codecs.
 - `ipc::frame` owns exact blocking request and response reads and writes.
-- `worker.rs` owns cancellation-aware response reads. Unix uses nonblocking reads.
-  Other platforms block in the read while a second thread watches for cancellation
-  and terminates the worker, which ends the read.
+- `worker.rs` owns response reads that stop at a cancellation or a deadline. Unix
+  uses nonblocking reads. Other platforms block in the read while a second thread
+  watches both and terminates the worker, which ends the read.
+- `worker_process.rs` lends the connection to the running task, so that progress
+  reports and the memory watcher can write to it. The worker loop takes it back
+  before it sends the response.
 - `ipc::shmem` owns mapping creation, opening, copying, reading, and cleanup.
 
 Protocol tests pin exact bytes, clean EOF, hostile flags, truncated values,
