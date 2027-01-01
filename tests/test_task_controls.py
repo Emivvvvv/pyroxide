@@ -304,7 +304,7 @@ def test_retry_delay_doubles():
 
     @task(retries=2, retry_delay=0.1)
     def failing():
-        times.append(time.monotonic())
+        times.append(time.perf_counter())  # Fine-grained on Windows too.
         raise ValueError
 
     with pytest.raises(ValueError):
